@@ -1,85 +1,72 @@
 module ABBAj
+include("Parallel.jl")
 include("Compress.jl")
-include("Digitization.jl")
 include("Reconstruction.jl")
+include("Digitization.jl")
 using .Compress, .Digitization, .Reconstruction
-using Statistics
+using Statistics: mean, std
 
+include("Codebook.jl")
+include("Quantization.jl")
+include("Joint.jl")
+include("BatchDecode.jl")
+include("Utilities.jl")
+include("JointCodebook.jl")
+export compute_storage, symbol_counts, wcss, get_patches, patched_reconstruction
+export image_compress, image_decompress, general_compress, general_decompress
+export JABBA, QABBA, XABBA, fastABBA, Fitted, EncodedBatch, fit, transform, centers
+export QuantizedColumn, quantize_values, dequantize
+export codebook_dict, codebook_from_dict, save_codebook, load_codebook
+
+"""Write a codebook to an IO stream or JSON file. Requires using JSON."""
+function save_codebook end
+
+"""Load a codebook from an IO stream or JSON file. Requires using JSON."""
+function load_codebook end
 export fit_transform, inverse_transform, standard_data, load_sample
-
-
-"""
-ABBA: adaptive Brownian bridge-based symbolic aggregation of time series
-    A novel time series symbolic compressed technique with mean-based clustering.
-
-Examples:
-julia> time_series = load_samples(); # load time series samples 
-
-julia> symbols, model = fit_transform(time_series, 20, 0.1); # use 20 symbols with compressed tolerance of 0.1
-julia> r_time_series = inverse_transform(symbols, model, time_series[1]); # inverse transform time series
-
-julia> symbols, model = fit_transform(time_series, 20, 0.1, 10); # use 20 symbols with compressed tolerance of 0.1 
-                                                                 # and run in parallel kmeans with 10 threads
-julia> r_time_series = inverse_transform(symbols, model, time_series[1]); # inverse transform time series
-
-Reference
-Elsworth, S., Güttel, S. ABBA: adaptive Brownian bridge-based symbolic aggregation of time series. 
-Data Min Knowl Disc 34, 1175–1200 (2020). https://doi.org/10.1007/s10618-020-00689-6
+export compress, digitize, inverse_digitize, quantize, inverse_compress, fillna, Model
 
 """
-global ABBA_PARAM_MU, ABBA_PARAM_SCL = Ref{Float64}(0.0), Ref{Float64}(1.0)
+    fit_transform(x, k, tol=0.5, nthreads=Threads.nthreads(), max_len=typemax(Int))
+    fit_transform(x; tol=0.1, alpha=0.5, sorting="2-norm", scl=1, max_len=-1,
+                  fillm=:bfill, alphabet_set=0)
 
-function fit_transform(series::AbstractVector, k::Int, tol=0.5::AbstractFloat, 
-                       nthreads=Threads.nthreads()::Int, max_len=typemax(Int)::Int
-                       )
-    @assert(k > 0 && typeof(k) == Int)
-    @assert(tol > 0)
-    @assert(max_len >=1)
-    global ABBA_PARAM_MU, ABBA_PARAM_SCL;
-    scl_series, ABBA_PARAM_MU, ABBA_PARAM_SCL= standard_data(series);
-    if (ABBA_PARAM_SCL==0)
-       ABBA_PARAM_SCL = 1;
-    end
-    # scl_series = copy(series);
-    compressed = compress(scl_series, tol, max_len);
-    symbols, model = digitization_k(compressed, k, nthreads);
-    
-    return symbols, model;
+Return (symbols, model). Positional k uses up to k clusters on a standardized
+signal. The keyword-only fABBA path uses raw samples and groups scaled pieces.
+Both models store increments in original units. Save the first sample separately.
+"""
+function fit_transform(series::AbstractVector, k::Int, tol=0.5,
+                       nthreads::Int=Threads.nthreads(), max_len=typemax(Int))
+    x, _, scale = standard_data(series)
+    pieces = compress(x, tol, max_len)
+    symbols, model = digitization_k(pieces, k, nthreads)
+    model.centers[:,2] .*= scale
+    return symbols, model
 end
 
-
-function inverse_transform(symbols::Array{Char,1}, 
-                           model::Digitization.Model, 
-                           start=0.0::AbstractFloat
-                           )
-    pieces = inverse_digitize(symbols, model);
-    pieces = quantize(pieces);
-    reconstructed_ts = inverse_compress(pieces, start);
-    reconstructed_ts = broadcast(*, reconstructed_ts, ABBA_PARAM_SCL);
-    reconstructed_ts = broadcast(+, reconstructed_ts, ABBA_PARAM_MU);
-    return reconstructed_ts;
+function fit_transform(series::AbstractVector; tol=0.1, alpha=0.5, sorting="2-norm",
+                       scl=1, max_len=-1, fillm=:bfill, alphabet_set=0,
+                       partition=nothing, partition_rate=nothing, n_jobs=1)
+    pieces = compress(series; tol, max_len, fillm, partition, partition_rate, n_jobs)
+    return digitize(pieces; alpha, sorting, scl, alphabet_set)
 end
 
+"""Decode a string or character vector from the first sample in original units."""
+function inverse_transform(symbols, model::Model, start::Real=0.0)
+    return inverse_compress(quantize(inverse_digitize(symbols, model)), start)
+end
 
-
+"""Return standardized samples, sample mean and effective scale (one for constant signals)."""
 function standard_data(series::AbstractVector)
-    PARARM_SCL = Statistics.std(series);
-    PARARM_MU =  mean(series);
-    scl_series = broadcast(-, copy(series), PARARM_MU);
-    scl_series = broadcast(/, scl_series, PARARM_SCL);
-    return scl_series, PARARM_MU, PARARM_SCL;
+    length(series) >= 2 || throw(ArgumentError("need at least two samples"))
+    x = fillna(series, :error)
+    mu = mean(x)
+    scale = std(x; mean=mu)
+    isfinite(mu) && isfinite(scale) || throw(ArgumentError("nonfinite mean or scale"))
+    iszero(scale) && (scale = 1.0)
+    return (x .- mu) ./ scale, mu, scale
 end
 
-
-
-function load_sample(len=1000::Int, freq=20.0::AbstractFloat)
-    sample = zeros(len);
-    j = 1;
-    for i in range(0, len-1, step=1)*(1/freq)
-        sample[j] = sin(i);
-        j = j + 1;
-    end
-    return sample;
-end
-
+"""Generate a sinusoidal sample for the examples."""
+load_sample(len::Int=1000, freq::Real=20.0) = [sin(i * (1/freq)) for i in 0:len-1]
 end

@@ -1,60 +1,64 @@
 # ABBAj
 
-[![Build Status](https://app.travis-ci.com/nla-group/ABBAj.jl.svg?branch=master)](https://app.travis-ci.com/github/nla-group/ABBAj.jl)
-[![Build Status](https://github.com/nla-group/ABBAj.jl/actions/workflows/ci.yml/badge.svg)](https://github.com/nla-group/ABBAj.jl/actions)
-[![codecov](https://codecov.io/gh/nla-group/ABBAj.jl/branch/master/graph/badge.svg?token=19A3126WBX)](https://codecov.io/gh/nla-group/ABBAj.jl)
+[![Build Status](https://github.com/nla-group/ABBAj.jl/actions/workflows/CI.yml/badge.svg)](https://github.com/nla-group/ABBAj.jl/actions)
 [![License](https://img.shields.io/badge/License-BSD%203--Clause-blue.svg)](https://opensource.org/licenses/BSD-3-Clause)
-[![Binder](https://mybinder.org/badge_logo.svg)](https://mybinder.org/v2/gh/nla-group/jlABBA/HEAD)
 [![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.6286546.svg)](https://doi.org/10.5281/zenodo.6286546)
 
-A Julia version of ABBA with parallel k-means implementation 
-> + Documentation: [![Dev](https://img.shields.io/badge/docs-latest-blue.svg)](https://nla-group.github.io/ABBAj.jl/dev/)
+ABBAj approximates real-valued time series by line segments, then replaces each
+segment with a symbol from a learned codebook. Keep the codebook and first value
+with the symbols to reconstruct a series.
 
-ABBA (Adaptive Brownian bridge-based aggregation) is a symbolic time series representation method introduced by Elsworth Steven and Stefan Güttel, which archives time-series compression and discretization by transforming time series into a symbolic representation. Compared to raw data, symbolic representation enjoys numerous benefits including dimensionality reduction, noises reduction, features discretization, and so on. The software `fABBA` (https://github.com/nla-group/fABBA) already provided ABBA transformation with appealing speed and tolerance-oriented digitization. Now our application of interest focus on that is it possible to accelerate ABBA by preserving k-means clustering? The package provides lightweight Julia implementation of the ABBA method, using ParallelKMeans.jl to achieve speedup in the digitization. 
+## Quick start
 
-`ABBAj` is a Julia module for time series transformation with ABBA. With `ABBAj`, you can employ ABBA in an efficient way to symbolize time series and applied the symbolic representation to the downstream time series task such as classification and forecasting. Compared to the ABBA module, `ABBAj` enjoys significantly faster speed while retaining the consistent reconstruction error of representation.  
-
-
-## Installation
-You can simply install the stable version of this package by running in Julia (Work in progress):
-
-```julia
-pkg> add ABBAj
-```
-
-or download the repository via:
-```
-git clone https://github.com/nla-group/ABBAj.jl
-```
-
-## Examples
+For this development version use Julia 1.10 or later and run
+`julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'` in the checkout.
+Start Julia with `julia --project=.` for the examples.
 
 ```julia
-julia> time_series = load_sample(); # load time series samples 
-julia> symbols, model = fit_transform(time_series, 4, 0.1); # use 4 symbols with compressed tolerance of 0.1
-julia> r_time_series = inverse_transform(symbols, model, time_series[1]); # inverse transform time series
+using ABBAj
+x = 10 .+ load_sample()
+s, book = fit_transform(x, 4, 0.1)
+y = inverse_transform(s, book, first(x))
+
+# Greedy fABBA aggregation, with no fixed number of clusters
+symbols, model = fit_transform(x; tol=0.01, alpha=0.2, sorting="2-norm")
+decoded = inverse_transform(String(symbols), model, first(x))
 ```
 
-The reconstruction is shown below.
+## Choosing parameters
 
-<img src="docs/src/demo.png" alt="Reconstruction" width="360"/>
+The positional API retains the original standardized, threaded k-means path.
+The requested k is an upper bound when fewer distinct pieces exist.
+The keyword API compresses the original samples. For a segment of w intervals,
+the allowed sum of squared interpolation errors is `tol * (w - 1)` plus roundoff.
+This bound applies before grouping. Larger tolerances allow greater deviations.
+The radius `alpha` applies in the two-dimensional feature space scaled by
+population standard deviations, with length weighted by `scl`.
+Choose `sorting` from `"2-norm"`, `"1-norm"`, `"lexi"`, `"norm"`, or `"pca"`.
+Ties and floating-point differences can change symbol order across implementations.
+`max_len=1` forces one interval per piece. The unlimited setting is `-1`.
 
+Use `fillna(x, :bfill)` before saving the first value if it can be missing.
+The keyword API accepts `fillm=:bfill` (default), `:ffill`, `:zero`, `:mean`,
+`:median` or `:error`. A custom `alphabet_set` can be a string of distinct characters.
 
-## Julia ABBA VS Python ABBA
-We run `ABBAj` and Python ABBA in 100 random samples and each sample with 5000 noises generated from normal distribution by specifying the number of symbols at 100, 1000, respectively. 
+## Codebook exchange
 
-The comparison of root-mean-square deviation :
+`codebook_dict(model)` returns independent arrays in the fABBA schema v1
+format. Encode this dictionary using your JSON library. To decode, pass the
+parsed dictionary to `codebook_from_dict` and keep symbols and the starting
+value separately. Backend-specific aggregation diagnostics are omitted.
 
-<img src="docs/src/MSE.png" alt="mse" width="430"/>
+## Migration from 0.1.1
 
-The comparison of runtime:
+The decoder takes an original-unit starting value and defaults to zero.
+Codebooks now contain original-unit increments, eliminating shared scaling state.
+Regenerate old models and save the first sample with each encoding.
+`quantize` returns a copy and rounds cumulative durations half up.
+Julia 1.10 is the new minimum.
 
-<img src="docs/src/RUNTIME.png" alt="runtime" width="430"/>
+## References
 
-The two figures shown in above demonstrate that by using Julia, `ABBAj` runs much faster than ABBA while the reconstruction accuracy is preserved. The difference results from the k-means implementation.
-
-
-
-
-### Referece
 Elsworth, S., Güttel, S. ABBA: adaptive Brownian bridge-based symbolic aggregation of time series. Data Min Knowl Disc 34, 1175–1200 (2020). https://doi.org/10.1007/s10618-020-00689-6
+
+Chen, X. and Güttel, S. (2023). An efficient aggregation method for the symbolic representation of temporal data. https://doi.org/10.1145/3532622

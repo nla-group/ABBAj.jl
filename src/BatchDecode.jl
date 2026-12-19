@@ -1,0 +1,89 @@
+function decode_row(symbols, book, start, endpoint)
+    # Round each cumulative end once. A new accumulator is required per row.
+    total = 0.0
+    for c in symbols
+        idx = get(book.hashmap,c,0)
+        idx > 0 || throw(ArgumentError("unknown symbol $c"))
+        total += book.centers[idx,1]
+    end
+    y = Vector{Float64}(undef,Base.Checked.checked_add(1,floor(Int,total+0.5)))
+    y[1] = start
+    elapsed = 0.0
+    pos = 1
+    for c in symbols
+        idx = book.hashmap[c]
+        elapsed += book.centers[idx,1]
+        stop = floor(Int,elapsed+0.5)+1
+        width = stop-pos
+        width >= 1 || throw(ArgumentError("invalid center duration"))
+        v = book.centers[idx,2]
+        dest = endpoint ? v : y[pos]+v
+        step = (endpoint ? dest-y[pos] : v) / width
+        for j in 1:width-1
+            y[pos+j] = y[pos] + step*j
+        end
+        y[stop] = dest
+        pos = stop
+    end
+    return y
+end
+
+function resized(row,width,method)
+    n = length(row)
+    n == width && return row
+    result = Vector{Float64}(undef,width)
+    copyto!(result,1,row,1,min(n,width))
+    if n < width
+        result[n+1:end] .= last(row)
+    elseif method == :keep_ends
+        result[end] = last(row)
+    end
+    return result
+end
+
+function restore(rows, batch, policy, method)
+    shape = batch.shape
+    isempty(shape) && return rows
+    if length(shape)==1
+        joined = reduce(vcat,rows)
+        return policy === true ? resized(joined,only(shape),method) : joined
+    end
+    width = batch.last_dim ? last(shape) : prod(Base.tail(shape))
+    if policy === false || (policy === :auto && length(shape)==2 && any(r -> length(r)!=width, rows))
+        return rows
+    end
+    data = Matrix{Float64}(undef,width,length(rows))
+    for (i,row) in enumerate(rows)
+        data[:,i] .= resized(row,width,method)
+    end
+    return reverse_axes(reshape(data,reverse(shape)))
+end
+
+"""
+    inverse_transform(batch, fitted, starts=batch.starts; n_jobs=1, restore_shape=:auto)
+
+Decode rows independently. With :auto, tensors regain their original shape,
+matrices with changed durations return vectors of rows, and chunks concatenate.
+Use true to force the original dense shape, or false to avoid padding/trimming.
+"""
+function inverse_transform(batch::EncodedBatch, m::Fitted, starts::AbstractVector=batch.starts;
+                           n_jobs=1, restore_shape=:auto)
+    restore_shape in (:auto,true,false) || throw(ArgumentError("invalid restore_shape"))
+    rows = decode_rows(batch,m,starts,n_jobs)
+    return restore(rows,batch,restore_shape,m.options.trim_method)
+end
+
+function decode_rows(sequences,m,starts,jobs)
+    length(sequences)==length(starts) && all(v -> v isa Real && isfinite(Float64(v)),starts) ||
+        throw(ArgumentError("supply one finite starting value per row"))
+    book = unpack(m.parameters)
+    endpoint = m.options isa JointConfig{:endpoint}
+    rows = Vector{Vector{Float64}}(undef,length(sequences))
+    foreach_job(length(rows),jobs) do i
+        rows[i] = decode_row(sequences[i],book,starts[i],endpoint)
+    end
+    return rows
+end
+
+inverse_transform(sequences::AbstractVector, m::Fitted, starts::AbstractVector; n_jobs=1) =
+    decode_rows(sequences,m,starts,n_jobs)

@@ -1,0 +1,6 @@
+/Manifest.toml
+/Manifest-v*.toml
+/docs/Manifest.toml
+/docs/build/
+*.cov
+*.jl.mem

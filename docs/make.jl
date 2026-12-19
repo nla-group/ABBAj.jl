@@ -1,16 +1,15 @@
-using Documenter
+using Documenter, ABBAj
 
-push!(LOAD_PATH,"../src/")
 makedocs(
     authors="Stefan Güttel & Xinye Chen",
-    sitename = "ABBAj",
-    format = Documenter.HTML(),
+    sitename="ABBAj",
+    format=Documenter.HTML(),
     pages=["Home" => "index.md"],
+    modules=[ABBAj],
+    checkdocs=:exports,
+    remotes=nothing,
 )
 
-# Documenter can also automatically deploy documentation to gh-pages.
-# See "Hosting Documentation" and deploydocs() in the Documenter manual
-# for more information.
-deploydocs(
-    repo = "github.com/nla-group/ABBAj.jl.git"
-)
+if get(ENV, "GITHUB_EVENT_NAME", "") == "push" && !isempty(get(ENV,"DOCUMENTER_KEY",""))
+    deploydocs(repo="github.com/nla-group/ABBAj.jl.git", devbranch="master")
+end
