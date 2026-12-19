@@ -22,6 +22,9 @@ function compute_storage(batch::EncodedBatch,m::Fitted; bits_for_ts=64,
                          symbol_bits=max(8,ndigits(length(m.parameters.hashmap)-1;base=2)))
     q = m.parameters
     l, v, extra = q isa PackedBook ? (q.lengths.bits,q.values.bits,256) : (64,64,0)
+    if !isnothing(batch.durations)
+        extra += 8*sum(w -> cld(ndigits(w;base=2),7),Iterators.flatten(batch.durations))
+    end
     return storage_bits(sum(length,batch),length(q.hashmap),length(batch),l,v,
                         symbol_bits,bits_for_ts,extra)
 end

@@ -79,12 +79,33 @@ Regenerate old models and save the first sample with each encoding.
 `quantize` returns a copy and rounds cumulative durations half up.
 Julia 1.10 is the new minimum.
 
+## Indexed encoding and archives
+
+```julia
+using ABBAj
+train = [sin(i/6+j) for j in 1:6, i in 1:256]
+test = [cos(i/6+j) for j in 1:3, i in 1:256]
+enc = prepare_encoder(fit(XABBA(tol=.001,alpha=.1),train; n_jobs=2))
+batch, starts = transform(enc,test; exact_lengths=true)
+io = IOBuffer()
+bytes = save_archive(io,batch,enc)
+stored, model = load_archive(seekstart(io))
+@assert size(inverse_transform(stored,model)) == size(test)
+```
+
+Exact durations cost additional bytes. The default keeps the existing
+symbol-only timing behavior. See [archives and acceleration](docs/src/archives.md)
+for the binary layout, parallel training, pinned Beef files and optional
+KernelAbstractions lookup. [Python adapters](interop/README.md) cover FAISS
+and trusted single-series pickle migration. See [measurements](benchmark/NEXT.zh.md)
+for actual file sizes and the cost of preserving timing.
+
 ## Validation
 
 ```sh
 julia --project=. -t 4 examples/workflows.jl
 julia --project=. -t 4 benchmark/run.jl
-julia --project=docs -e 'using Pkg; Pkg.develop(path=pwd()); Pkg.instantiate()'
+julia --project=docs -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
 julia --project=docs docs/make.jl
 ```
 

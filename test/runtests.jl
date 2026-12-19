@@ -107,3 +107,9 @@ include("json.jl")
 
 include("compression.jl")
 include("performance.jl")
+include("stage3.jl")
+
+using Aqua
+@testset "package quality" begin
+    Aqua.test_all(ABBAj)
+end

@@ -1,5 +1,6 @@
 name: CI
 on:
+  workflow_dispatch:
   pull_request:
   push:
     branches: [master]
@@ -30,6 +31,11 @@ jobs:
         with:
           delete-old-caches: 'false'
       - uses: julia-actions/julia-buildpkg@v1
+      - name: Check core without optional imports
+        run: >-
+          julia --project=. -e 'using ABBAj;
+          @assert isnothing(Base.get_extension(ABBAj, :ABBAjJSONExt));
+          @assert isnothing(Base.get_extension(ABBAj, :ABBAjKernelExt))'
       - uses: julia-actions/julia-runtest@v1
       - run: julia --project=. examples/workflows.jl
       - uses: julia-actions/julia-processcoverage@v1
@@ -39,6 +45,27 @@ jobs:
         with:
           files: lcov.info
           token: ${{ secrets.CODECOV_TOKEN }}
+  kernels:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        ka: ['0.9', '0.10']
+    steps:
+      - uses: actions/checkout@v6
+      - uses: julia-actions/setup-julia@v3
+        with:
+          version: '1'
+      - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
+      - name: Check optional device extension with CPU backend
+        env:
+          KA_VERSION: ${{ matrix.ka }}
+        run: |
+          julia -e 'using Pkg; Pkg.activate(;temp=true); Pkg.develop(path=pwd());
+            Pkg.add(PackageSpec(name="KernelAbstractions", version=ENV["KA_VERSION"]));
+            include("test/kernel.jl")'
   docs:
     runs-on: ubuntu-latest
     steps:
@@ -46,7 +73,10 @@ jobs:
       - uses: julia-actions/setup-julia@v3
         with:
           version: '1'
-      - run: julia --project=docs -e 'using Pkg; Pkg.instantiate()'
+      - uses: julia-actions/cache@v3
+        with:
+          delete-old-caches: 'false'
+      - run: julia --project=docs -e 'using Pkg; Pkg.develop(path=pwd()); Pkg.instantiate()'
       - run: julia --project=docs docs/make.jl
         env:
-          DOCUMENTER_KEY: ${{ secrets.DOCUMENTER_KEY }}
+          DOCUMENTER_KEY: ${{ github.event_name == 'push' && secrets.DOCUMENTER_KEY || '' }}

@@ -1,7 +1,9 @@
-function decode_row(symbols, book, start, endpoint, single=false)
+function decode_row(symbols, book, start, endpoint, single=false, durations=nothing)
+    isnothing(durations) || length(durations) == length(symbols) && all(>(0),durations) ||
+        throw(ArgumentError("need one positive duration per symbol"))
     # Round each cumulative end once. A new accumulator is required per row.
     total = 0.0
-    for c in symbols
+    for (i,c) in enumerate(symbols)
         idx = get(book.hashmap,c,0)
         idx > 0 || throw(ArgumentError("unknown symbol $c"))
         if single
@@ -9,15 +11,15 @@ function decode_row(symbols, book, start, endpoint, single=false)
             isfinite(w) && w >= 1 && isfinite(book.centers[idx,2]) ||
                 throw(ArgumentError("pieces must be finite with lengths >= 1"))
         end
-        total += book.centers[idx,1]
+        total += isnothing(durations) ? book.centers[idx,1] : durations[i]
     end
     y = Vector{Float64}(undef,Base.Checked.checked_add(1,floor(Int,total+0.5)))
     y[1] = start
     elapsed = 0.0
     pos = 1
-    for c in symbols
+    for (i,c) in enumerate(symbols)
         idx = book.hashmap[c]
-        elapsed += book.centers[idx,1]
+        elapsed += isnothing(durations) ? book.centers[idx,1] : durations[i]
         stop = floor(Int,elapsed+0.5)+1
         width = stop-pos
         width >= 1 || throw(ArgumentError("invalid center duration"))
@@ -91,12 +93,19 @@ function decode_rows(sequences,m,starts,jobs)
         throw(ArgumentError("supply one finite starting value per row"))
     book = unpack(m.parameters)
     endpoint = m.options isa JointConfig{:endpoint}
+    durations = sequences isa EncodedBatch ? sequences.durations : nothing
+    isnothing(durations) || length(durations)==length(sequences) ||
+        throw(ArgumentError("wrong number of duration rows"))
     rows = Vector{Vector{Float64}}(undef,length(sequences))
     foreach_job(length(rows),jobs) do i
-        rows[i] = decode_row(sequences[i],book,starts[i],endpoint)
+        widths = isnothing(durations) ? nothing : durations[i]
+        rows[i] = decode_row(sequences[i],book,starts[i],endpoint,false,widths)
     end
     return rows
 end
 
 inverse_transform(sequences::AbstractVector, m::Fitted, starts::AbstractVector; n_jobs=1) =
     decode_rows(sequences,m,starts,n_jobs)
+
+inverse_transform(batch::EncodedBatch, enc::PreparedEncoder, starts::AbstractVector=batch.starts; kwargs...) =
+    inverse_transform(batch,enc.model,starts; kwargs...)

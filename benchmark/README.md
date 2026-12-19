@@ -84,3 +84,11 @@ temporary directory, not the package source.
 
 See [the measured results and limitations](REPORT.zh.md) and
 [the complete table](comparison.csv).
+
+## Archive and index measurements
+
+After generating the inputs, run
+`julia --project=. -t 4 benchmark/next.jl "$work/data"`.
+This measures real ABJ1 files on held-out observations, checks serial and
+threaded symbol equivalence and compares repeated 128-point transforms
+against an explicit snapshot. See [the follow-up report](NEXT.zh.md).

@@ -52,14 +52,17 @@ to compare Julia implementations, not the Python peak columns.
 Held-out encoding visits duration groups in increasing order of distance
 and searches sorted values within each group. Equal rounded Euclidean
 distances keep the first original center. Small queries use a direct scan.
-The index is shared by workers for one call and rebuilt on each transform.
+The index is shared by workers. Use `prepare_encoder` to reuse a snapshot
+across calls. Calling transform on a mutable fitted book rebuilds the index.
 The test suite checks indexed results against exhaustive lookup, including
 equal distances, duplicate centers and extreme values.
 
 ## Compatibility scope
 
-The package targets Julia 1.10 and later 1.x releases. Core routines run
-on CPU. No Python runtime, GPU/FAISS bindings, external dataset downloaders,
-estimator plug-ins or Python pickle readers are included. Serialized
-codebooks only carry inference information. The API returns Julia tuples
-and separate model objects. Preserve starts and batch shapes separately.
+Julia 1.10 is the minimum. The optional kernel extension supports
+Float64 nearest-center lookup. The optional Python adapters cover FAISS
+clustering and trusted single-series pickle conversion. See
+[Archives and acceleration](archives.md) for constraints. Core package
+tests require neither Python, network access to datasets nor a GPU.
+Native archives and v2 JSON codebooks preserve inference settings.
+A JSON codebook alone does not include symbols, starts or durations.

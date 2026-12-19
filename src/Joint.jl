@@ -66,6 +66,19 @@ XABBA(; alpha=0.1, random_state=42, trim_method=:pad, kwargs...) =
 """Configure sampled k-means on scaled segments. Use fit_transform or fit."""
 fastABBA(; kwargs...) = JABBA(; init=:sampled, kwargs...)
 
+# The Python fast quantized variants fit a single series and sample during k-means.
+function fast_quantized(alg; init=:agg,r=1,alpha=.5,partition=1,
+                        random_state=2022,max_iter=2,kwargs...)
+    method = Symbol(init) == :kmeans ? :sampled : init
+    return alg(;init=method,r,alpha,partition,random_state,max_iter,kwargs...)
+end
+
+"""Single-series QABBA preset. Select init=:kmeans for sampled clustering."""
+fastQABBA(;kwargs...) = fast_quantized(QABBA;kwargs...)
+
+"""Single-series XABBA preset with absolute endpoint quantization."""
+fastXABBA(;kwargs...) = fast_quantized(XABBA;kwargs...)
+
 """Fitted, reusable joint encoder. The codebook is independent of batch layout."""
 struct Fitted{C,B}
     options::C
@@ -84,7 +97,9 @@ struct EncodedBatch{N} <: AbstractVector{Vector{Char}}
     starts::Vector{Float64}
     shape::NTuple{N,Int}
     last_dim::Bool
+    durations::Union{Nothing,Vector{Vector{Int}}}
 end
+EncodedBatch(rows,starts,shape,last_dim) = EncodedBatch(rows,starts,shape,last_dim,nothing)
 Base.size(b::EncodedBatch) = size(b.rows)
 Base.getindex(b::EncodedBatch, i::Int) = b.rows[i]
 Base.IndexStyle(::Type{<:EncodedBatch}) = IndexLinear()
@@ -173,15 +188,24 @@ function cluster_labels(z,cfg,jobs)
     return m == n ? result.assignments : nearest(z,permutedims(result.centers))
 end
 
-function train(cfg::JointConfig{M}, p, samples, jobs) where M
+function train(cfg::JointConfig{M}, p, samples, jobs, clusterer) where M
     z = Digitization.scaled(p,cfg.scl)
     n = size(p,1)
     alpha = cfg.alpha
-    if cfg.init == :agg
+    if !isnothing(clusterer)
+        cfg.init == :kmeans || throw(ArgumentError("custom clusterer requires init=:kmeans"))
+        k = min(cfg.k,n)
+        ids = clusterer(z,k)
+        ids isa AbstractVector && length(ids)==n &&
+            all(i -> i isa Integer && !(i isa Bool) && 1 <= i <= k,ids) ||
+            throw(ArgumentError("clusterer must return one integer label in 1:k per segment"))
+        symbols,book = Digitization.encode(p,Int.(ids),cfg.alphabet)
+        alpha = nothing
+    elseif cfg.init == :agg
         if isnothing(alpha)
             alpha = (30*(samples-n)*cfg.tol^2/(cfg.eta^4*samples))^0.25
         end
-        labels, seeds = Digitization.aggregate(z,alpha,cfg.sorting)
+        labels, seeds = Digitization.joint_aggregate(z,alpha,cfg.sorting,jobs)
         # Joint aggregation represents each group by its seed, not its mean.
         coords = p[seeds,1:2]
         if cfg.scl == 0
@@ -201,54 +225,90 @@ function train(cfg::JointConfig{M}, p, samples, jobs) where M
 end
 
 """
-    fit_transform(config, data; n_jobs=1)
+    fit_transform(config, data; n_jobs=1, exact_lengths=false, clusterer=nothing)
 
 Learn a shared codebook and return (encoded_batch, fitted_model).
 The last axis is time by default. A vector of vectors can hold unequal lengths.
 """
-function fit_transform(cfg::JointConfig, x::AbstractArray; n_jobs=1)
+function fit_transform(cfg::JointConfig, x::AbstractArray; n_jobs=1,
+                       exact_lengths::Bool=false, clusterer=nothing)
     jobs = workers(n_jobs)
     pieces, counts, starts, shape, samples = prepare(cfg,x,jobs)
-    symbols, fitted = train(cfg,pieces,samples,jobs)
+    symbols, fitted = train(cfg,pieces,samples,jobs,clusterer)
     rows = Vector{Vector{Char}}(undef,length(counts))
+    return assemble_batch(rows,symbols,pieces,counts,starts,shape,cfg.last_dim,exact_lengths), fitted
+end
+
+function assemble_batch(rows,symbols,pieces,counts,starts,shape,last_dim,exact)
+    widths = exact ? Vector{Vector{Int}}(undef,length(rows)) : nothing
     offset = 0
     for i in eachindex(rows)
-        count = counts[i]
-        rows[i] = symbols[offset+1:offset+count]
-        offset += count
+        span = offset+1:offset+counts[i]
+        rows[i] = symbols[span]
+        exact && (widths[i] = Int.(view(pieces,span,1)))
+        offset += counts[i]
     end
-    return EncodedBatch(rows,starts,shape,cfg.last_dim), fitted
+    return EncodedBatch(rows,starts,shape,last_dim,widths)
 end
 
 """Fit a shared codebook without retaining training samples or starts."""
-function fit(cfg::JointConfig, x::AbstractArray; n_jobs=1)
+function fit(cfg::JointConfig, x::AbstractArray; n_jobs=1, clusterer=nothing)
     jobs = workers(n_jobs)
     pieces, _, _, _, samples = prepare(cfg,x,jobs)
-    return last(train(cfg,pieces,samples,jobs))
+    return last(train(cfg,pieces,samples,jobs,clusterer))
 end
 
-"""Encode held-out data by nearest physical center. Return the batch and its starts."""
-function transform(m::Fitted, x::AbstractArray; n_jobs=1)
-    jobs = workers(n_jobs)
-    series, shape = split_input(x,m.options,jobs)
-    book = unpack(m.parameters)
+"""An independent, reusable snapshot of a fitted encoder and its search index."""
+struct PreparedEncoder{F,I}
+    model::F
+    chars::Vector{Char}
+    index::I
+end
+
+function ordered_chars(book)
     chars = Vector{Char}(undef,length(book.hashmap))
     for (char,id) in book.hashmap
         chars[id] = char
     end
-    c = book.centers
-    index = size(c,1) >= 32 && sum(length,series) >= 128 ? CenterIndex(c) : c
-    return encode_rows(m,series,shape,jobs,chars,index)
+    return chars
 end
 
-function encode_rows(m,series,shape,jobs,chars,index)
+"""Build an encoder snapshot once for repeated transform calls. Treat it as read-only."""
+function prepare_encoder(m::Fitted)
+    snapshot = deepcopy(m)
+    book = unpack(snapshot.parameters)
+    c = book.centers
+    index = size(c,1) >= 32 ? CenterIndex(c) : c
+    return PreparedEncoder(snapshot,ordered_chars(book),index)
+end
+
+function transform(enc::PreparedEncoder, x::AbstractArray; n_jobs=1, exact_lengths::Bool=false)
+    jobs = workers(n_jobs)
+    series, shape = split_input(x,enc.model.options,jobs)
+    return encode_rows(enc.model,series,shape,jobs,enc.chars,enc.index,exact_lengths)
+end
+
+"""Encode held-out data. Set exact_lengths=true to retain every original segment width."""
+function transform(m::Fitted, x::AbstractArray; n_jobs=1, exact_lengths::Bool=false)
+    jobs = workers(n_jobs)
+    series, shape = split_input(x,m.options,jobs)
+    book = unpack(m.parameters)
+    chars = ordered_chars(book)
+    c = book.centers
+    index = size(c,1) >= 32 && sum(length,series) >= 128 ? CenterIndex(c) : c
+    return encode_rows(m,series,shape,jobs,chars,index,exact_lengths)
+end
+
+function encode_rows(m,series,shape,jobs,chars,index,exact_lengths)
     rows = [Char[] for _ in eachindex(series)]
+    durations = exact_lengths ? [Int[] for _ in eachindex(series)] : nothing
     starts = scan_rows(m.options,series,shape,jobs) do i, width, value
         push!(rows[i], chars[nearest_id(width,value,index)])
+        isnothing(durations) || push!(durations[i],Int(width))
     end
     # Release excess growth capacity before callers retain the encoded batch.
     for row in rows
         sizehint!(row,length(row))
     end
-    return EncodedBatch(rows,starts,shape,m.options.last_dim), starts
+    return EncodedBatch(rows,starts,shape,m.options.last_dim,durations), starts
 end

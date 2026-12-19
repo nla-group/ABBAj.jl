@@ -1,0 +1,17 @@
+[deps]
+ABBAj = "6b41afa3-2ed9-49a7-abc1-b2d458227d0d"
+Aqua = "4c88cf16-eb10-579e-8560-4a9242c79595"
+JSON = "682c06a0-de6a-54ab-a142-c8b1cf79cde6"
+Random = "9a3f8284-a2c9-5f02-9a11-845980a1fd5c"
+Test = "8dfed614-e22c-5e08-85e1-65c5234f0b40"
+
+[sources]
+ABBAj = {path = ".."}
+
+[compat]
+ABBAj = "0.2"
+Aqua = "0.8"
+JSON = "1"
+Random = "1"
+Test = "1"
+julia = "1.10"

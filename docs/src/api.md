@@ -19,10 +19,17 @@ ABBAj.JABBA
 ABBAj.QABBA
 ABBAj.XABBA
 ABBAj.fastABBA
+ABBAj.fastQABBA
+ABBAj.fastXABBA
 ABBAj.fit
 ABBAj.transform
 ABBAj.Fitted
 ABBAj.EncodedBatch
+ABBAj.PreparedEncoder
+ABBAj.prepare_encoder
+ABBAj.save_archive
+ABBAj.load_archive
+ABBAj.load_beef
 ABBAj.centers
 ABBAj.QuantizedColumn
 ABBAj.quantize_values

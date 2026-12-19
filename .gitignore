@@ -4,3 +4,5 @@
 /docs/build/
 *.cov
 *.jl.mem
+/test/Manifest*.toml
+/docs/Manifest-v*.toml

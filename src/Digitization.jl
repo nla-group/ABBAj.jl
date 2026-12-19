@@ -2,6 +2,7 @@ module Digitization
 using LinearAlgebra: svd
 using Statistics: std, mean
 using ParallelKMeans: kmeans
+using ..ABBAj: foreach_job
 using ..Compress: nonnegative
 using ..Reconstruction: checked_pieces
 
@@ -135,4 +136,5 @@ function aggregate(z, radius, mode)
     return labels, seeds
 end
 
+include("ParallelAggregation.jl")
 end

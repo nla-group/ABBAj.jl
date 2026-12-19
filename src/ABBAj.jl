@@ -13,8 +13,13 @@ include("Joint.jl")
 include("BatchDecode.jl")
 include("Utilities.jl")
 include("JointCodebook.jl")
+include("Archive.jl")
+include("Datasets.jl")
+
 export compute_storage, symbol_counts, wcss, get_patches, patched_reconstruction
 export image_compress, image_decompress, general_compress, general_decompress
+export PreparedEncoder, prepare_encoder, save_archive, load_archive, load_beef
+export fastQABBA, fastXABBA
 export JABBA, QABBA, XABBA, fastABBA, Fitted, EncodedBatch, fit, transform, centers
 export QuantizedColumn, quantize_values, dequantize
 export codebook_dict, codebook_from_dict, save_codebook, load_codebook

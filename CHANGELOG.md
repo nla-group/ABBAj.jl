@@ -13,6 +13,12 @@
 
 ### Added
 
+- Prepared encoder snapshots, optional exact durations, ABJ1 archives and
+  deterministic parallel sorting and aggregation for independent widths.
+- Explicit Beef dataset loading, KernelAbstractions lookup, custom clustering
+  callbacks, fastQABBA and fastXABBA presets, and optional Python adapters for FAISS and trusted v1 pickles.
+- A Pkg test workspace, Aqua checks and CPU backend extension CI.
+
 - Native radius aggregation, five sorting modes, custom alphabets, fill
   policies, partitioned compression, interpolation and patch utilities.
 - JABBA, sampled k-means, QABBA and XABBA. Reusable fitted models, integer
