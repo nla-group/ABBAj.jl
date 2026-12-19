@@ -1,4 +1,4 @@
-# Usage: julia --project=. -t 4 benchmark/next.jl <cases.py output directory>
+# Usage: julia --project=. -t 4 benchmark/archives.jl <cases.py output directory>
 using ABBAj, Statistics, LinearAlgebra
 
 function cost(f, n=1)

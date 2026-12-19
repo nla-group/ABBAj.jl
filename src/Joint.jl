@@ -227,8 +227,7 @@ end
 """
     fit_transform(config, data; n_jobs=1, exact_lengths=false, clusterer=nothing)
 
-Learn a shared codebook and return (encoded_batch, fitted_model).
-The last axis is time by default. A vector of vectors can hold unequal lengths.
+Learn a shared codebook and return (encoded_batch, fitted_model). The last axis is time by default. A vector of vectors can hold unequal lengths.
 """
 function fit_transform(cfg::JointConfig, x::AbstractArray; n_jobs=1,
                        exact_lengths::Bool=false, clusterer=nothing)
@@ -277,11 +276,7 @@ end
     prepare_encoder(model)
     prepare_encoder(backend, model; search=:auto)
 
-Build a read-only snapshot for repeated `transform(encoder, x)` calls.
-With KernelAbstractions loaded, the backend overload keeps the codebook on
-the active Float64 device. Choose `:indexed` for exact pruning or `:scan` for
-exhaustive search. The default switches to indexing at 32 centers. Keep the
-same device active and rebuild the snapshot after fitting a new model.
+Build a read-only snapshot for repeated `transform(encoder, x)` calls. With KernelAbstractions loaded, the backend overload keeps the codebook on the active Float64 device. Choose `:indexed` for exact pruning or `:scan` for exhaustive search. The default switches to indexing at 32 centers. Keep the same device active and rebuild the snapshot after fitting a new model.
 """
 function prepare_encoder(m::Fitted)
     snapshot = deepcopy(m)

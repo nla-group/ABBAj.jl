@@ -9,6 +9,7 @@ makedocs(
            "Joint encoding" => "joint.md",
            "Quantization and exchange" => "quantization.md",
            "Archives and acceleration" => "archives.md",
+           "Reusable inference and streams" => "pipeline.md",
            "Validation" => "validation.md",
            "API" => "api.md"],
     modules=[ABBAj],

@@ -1,0 +1,157 @@
+@testset "workspace ownership, shapes and reconstruction" begin
+    rng = Random.Xoshiro(55)
+    for alg in (JABBA,QABBA,XABBA), exact in (true,false), jobs in (1,4)
+        x = randn(rng,5,129)
+        m = fit(alg(tol=.2,alpha=.5),x)
+        ws = CodecWorkspace(m)
+        @test execution_path(ws)==:none
+        for a in (x, x[:,1:11], Float32.(x), x[1,:], reshape(x,5,3,43),
+                  [1. 2. NaN; 4. 5. 6.], [missing 1 3; 4 5 0])
+            b,s = transform!(ws,a;n_jobs=jobs,exact_lengths=exact)
+            ref,t = transform(m,a;n_jobs=jobs,exact_lengths=exact)
+            @test b.rows==ref.rows && s==t && b.durations==ref.durations
+            @test execution_path(ws)==:cpu
+            dest = zeros(size(a))
+            expected = inverse_transform(ref,m;restore_shape=true)
+            @test inverse_transform!(dest,ws,b;n_jobs=jobs) === dest
+            @test dest==expected
+            @test reconstruct!(dest,ws,a;n_jobs=jobs,exact_lengths=exact)==expected
+        end
+        b,_ = transform!(ws,x;exact_lengths=true)
+        old = b.rows[1],b.durations[1],b.starts
+        c,_ = transform!(ws,2x;exact_lengths=true)
+        @test old === (c.rows[1],c.durations[1],c.starts)
+        @test_throws DimensionMismatch inverse_transform!(zeros(2,2),ws,c)
+        @test_throws ArgumentError reconstruct!(x,ws,x)
+        c.rows[1][1] = '\0'
+        @test_throws ArgumentError inverse_transform!(similar(x),ws,c)
+    end
+    x = randn(rng,3,4,21)
+    ws = CodecWorkspace(fit(XABBA(last_dim=false),x))
+    b,_ = transform!(ws,x)
+    @test inverse_transform!(similar(x),ws,b) == inverse_transform(b,ws.encoder;restore_shape=true)
+    @test_throws ArgumentError transform!(ws,ones(2,1))
+    @test_throws ArgumentError transform!(ws,ones(2,2);n_jobs=0)
+    @test_throws ArgumentError reconstruct!(ones(2),ws,[[1.,2.],[2.,3.]])
+    @test first(transform!(ws,[[1.,2.],[1.,2.,3.]])).shape == ()
+end
+
+@testset "Huffman tables, safety and ABJ3" begin
+    rng = Random.Xoshiro(58)
+    for data in (UInt8[2],zeros(UInt8,9000),collect(UInt8,0:255),rand(rng,UInt8,15000),
+                 [zeros(UInt8,1000);rand(rng,UInt8,137)])
+        payload = ABBAj.huffman(data,-1)
+        @test ABBAj.unhuffman(IOBuffer(payload),length(data)) == data
+        @test ABBAj.huffman(data,-1) == payload
+        @test_throws ArgumentError ABBAj.unhuffman(IOBuffer(payload),length(data)-1)
+        @test_throws ArgumentError ABBAj.unhuffman(IOBuffer([payload;0x00]),length(data))
+    end
+    for data in (UInt8[0,0],UInt8[2,0,1,1,1,1,2],UInt8[2,0,1,1,2,1,0xff],
+                 UInt8[2,0,1,1,2,1,0x82],UInt8[2,0,1,1,2,1,0])
+        @test_throws ArgumentError ABBAj.unhuffman(IOBuffer(data),100)
+    end
+    for x in (randn(rng,4,83),zeros(5,401)), alg in (JABBA,QABBA,XABBA)
+        b,m = fit_transform(alg(max_len=1),x;exact_lengths=true)
+        function store(mode)
+            io = IOBuffer()
+            n = save_archive(io,b,m;packed=true,entropy=mode)
+            @test n == position(io)
+            take!(io)
+        end
+        raw,auto,compressed = store(:none),store(:auto),store(:huffman)
+        @test length(auto)==min(length(raw),length(compressed))
+        @test compressed[1:4]==codeunits("ABJ3")
+        @test_throws ArgumentError store(:unknown)
+        for data in (auto,compressed)
+            y,model = load_archive(IOBuffer(data))
+            @test y.rows==b.rows && y.durations==b.durations
+            @test inverse_transform(y,model)==inverse_transform(b,m)
+            @test_throws ArgumentError load_archive(IOBuffer(data);max_samples=length(x)-1)
+            @test_throws ArgumentError load_archive(IOBuffer(data);max_bytes=length(raw)-1)
+            broken = copy(data)
+            broken[end] ⊻= 0x01
+            @test_throws ArgumentError load_archive(IOBuffer(broken))
+        end
+    end
+end
+
+@testset "ABS1 shared model and incremental delivery" begin
+    rng = Random.Xoshiro(52)
+    x = randn(rng,11,113)
+    for alg in (JABBA,QABBA,XABBA), mode in (:none,:auto,:huffman), exact in (true,false)
+        m = fit(alg(tol=.01),x)
+        io = IOBuffer()
+        bytes = compress_stream(io,CodecWorkspace(m),x;block_size=3,entropy=mode,exact_lengths=exact)
+        @test position(io)==bytes
+        data = take!(io)
+        output = Matrix{Float64}[]
+        @test decompress_stream(a->push!(output,a),IOBuffer(data)) == 4
+        b,_ = transform(m,x;exact_lengths=exact)
+        @test reduce(vcat,output)==inverse_transform(b,m;restore_shape=true)
+        @test_throws ArgumentError decompress_stream(identity,IOBuffer(data);max_bytes=7)
+        @test_throws ArgumentError decompress_stream(identity,IOBuffer(data);max_samples=50)
+        for n in (0,5,length(data)÷2,length(data)-1)
+            @test_throws ArgumentError decompress_stream(identity,IOBuffer(data[1:n]))
+        end
+        data[end-8] ⊻= 0x01
+        delivered = Ref(0)
+        @test_throws ArgumentError decompress_stream(a->(delivered[]+=1),IOBuffer(data))
+        @test delivered[]==3
+    end
+    m = fit(JABBA(tol=0),x)
+    for n in (2,3,4,5,9,10,11)
+        io = IOBuffer()
+        compress_stream(io,m,collect(1.:n);block_size=3)
+        pieces = Vector{Float64}[]
+        decompress_stream(y->push!(pieces,y),seekstart(io))
+        @test sum(length,pieces)==n
+        @test all(v->2<=length(v)<=4,pieces)
+    end
+    io = IOBuffer()
+    compress_stream(io,m,(x[i:i,:] for i in 1:4))
+    compress_stream(io,m,Matrix{Float64}[])
+    seekstart(io)
+    @test decompress_stream(identity,io)==4
+    @test decompress_stream(identity,io)==0
+    @test eof(io)
+    @test_throws ArgumentError compress_stream(IOBuffer(),m,[1.])
+    @test_throws ArgumentError compress_stream(IOBuffer(),m,x;block_size=0)
+    mktempdir() do dir
+        path = joinpath(dir,"test.abs")
+        @test compress_stream(path,m,x)==filesize(path)
+        @test decompress_stream(identity,path)==1
+    end
+end
+
+@testset "reused buffers and long Huffman codes" begin
+    rng = Random.Xoshiro(64)
+    x = randn(rng,8,1024)
+    enc = prepare_encoder(fit(JABBA(tol=.05),x))
+    ws = CodecWorkspace(enc)
+    @test ws.encoder.index === enc.index
+    dest = similar(x)
+    function repeated!(dest,ws,x)
+        b,_ = transform!(ws,x;exact_lengths=true)
+        inverse_transform!(dest,ws,b)
+    end
+    repeated!(dest,ws,x)
+    # Leave headroom for compiler versions but reject a full-sized temporary.
+    @test (@allocated repeated!(dest,ws,x)) < sizeof(x)
+    frequencies = [1,1]
+    for _ in 1:16
+        push!(frequencies,sum(frequencies[end-1:end]))
+    end
+    data = reduce(vcat,[fill(UInt8(i),n) for (i,n) in enumerate(frequencies)])
+    shuffle!(rng,data)
+    coded = ABBAj.huffman(data,-1)
+    @test ABBAj.unhuffman(IOBuffer(coded),length(data)) == data
+    @test length(coded)<length(data)
+    # Removing a whole frame must break the checksum chain.
+    io = IOBuffer()
+    compress_stream(io,ws,x;block_size=2,entropy=:none)
+    bytes = take!(io)
+    span(i) = Int(ltoh(only(reinterpret(UInt32,bytes[i:i+3]))))+8
+    pos = 5+span(5)
+    deleteat!(bytes,pos:pos+span(pos)-1)
+    @test_throws ArgumentError decompress_stream(identity,IOBuffer(bytes))
+end

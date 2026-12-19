@@ -72,17 +72,17 @@ function compress(series::AbstractVector; tol=0.5, max_len=-1, fillm=:bfill,
     return reduce(vcat, chunks)
 end
 
-function residual(x,a,w,slope)
+@inline function residual(x,a,w,slope)
     err = 0.0
-    for j in 1:w-1
+    @inbounds for j in 1:w-1
         err += abs2((x[a] + slope*j) - x[a+j])
     end
     return err
 end
 
-function foreach_segment(emit, x, t, limit)
-    a = 1
-    while a < length(x)
+# Shared CPU/device primitive. Callers check non-finite results outside the kernel.
+@inline function next_segment(x,a,last,t,limit)
+    @inbounds begin
         # One interval is always exact. Accept it before trying longer segments.
         width = 1
         # Weighted variance of the slopes to interior samples. The weight
@@ -90,7 +90,7 @@ function foreach_segment(emit, x, t, limit)
         weight = 1.0
         avg = x[a+1]-x[a]
         m2 = 0.0
-        for w in 2:min(limit, length(x)-a)
+        for w in 2:min(limit, last-a)
             slope = (x[a+w] - x[a]) / w
             budget = t * (w-1) + eps(Float64)
             delta = slope - avg
@@ -107,7 +107,6 @@ function foreach_segment(emit, x, t, limit)
             weight = total
         end
         inc = x[a+width] - x[a]
-        isfinite(inc) || throw(ArgumentError("increment overflow"))
         besterr = residual(x,a,width,inc/width)
         # Large offsets can make the slope and original-unit calculations
         # disagree at a boundary. Never emit a segment outside its budget.
@@ -116,6 +115,14 @@ function foreach_segment(emit, x, t, limit)
             inc = x[a+width] - x[a]
             besterr = residual(x,a,width,inc/width)
         end
+        return width,inc,besterr
+    end
+end
+
+function foreach_segment(emit, x, t, limit)
+    a = 1
+    while a < length(x)
+        width,inc,besterr = next_segment(x,a,length(x),t,limit)
         isfinite(inc) && isfinite(besterr) || throw(ArgumentError("segment overflow"))
         emit(Float64(width), inc, besterr, x[a+width])
         a += width

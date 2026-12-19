@@ -15,6 +15,11 @@ include("Utilities.jl")
 include("JointCodebook.jl")
 include("Archive.jl")
 include("Datasets.jl")
+include("Workspace.jl")
+include("Streams.jl")
+export compress_stream, decompress_stream
+
+export CodecWorkspace, transform!, inverse_transform!, reconstruct!, execution_path
 
 export compute_storage, symbol_counts, wcss, get_patches, patched_reconstruction
 export image_compress, image_decompress, general_compress, general_decompress
@@ -37,9 +42,7 @@ export compress, digitize, inverse_digitize, quantize, inverse_compress, fillna,
     fit_transform(x; tol=0.1, alpha=0.5, sorting="2-norm", scl=1, max_len=-1,
                   fillm=:bfill, alphabet_set=0)
 
-Return (symbols, model). Positional k uses up to k clusters on a standardized
-signal. The keyword-only fABBA path uses raw samples and groups scaled pieces.
-Both models store increments in original units. Save the first sample separately.
+Return (symbols, model). Positional k uses up to k clusters on a standardized signal. The keyword-only fABBA path uses raw samples and groups scaled pieces. Both models store increments in original units. Save the first sample separately.
 """
 function fit_transform(series::AbstractVector, k::Int, tol=0.5,
                        nthreads::Int=Threads.nthreads(), max_len=typemax(Int))

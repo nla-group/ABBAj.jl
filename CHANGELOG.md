@@ -4,37 +4,23 @@
 
 ### Breaking changes
 
-- Julia 1.10 is the minimum supported version.
-- Decoding starts in original units, defaulting to zero. Regenerate old
-  codebooks because the prior decoder relied on the last fit's global state.
-- k is an upper bound on the number of distinct piece clusters. Empty,
-  invalid and nonfinite inputs are checked. Quantization copies its input
-  and rounds cumulative durations half up.
+- ABBAj now requires Julia 1.10 or later.
+- Codebooks store increments in original units. Regenerate models fitted with 0.1.1 and pass the original first sample to `inverse_transform`. The default start is zero.
+- The cluster count `k` is an upper bound when fewer distinct segments exist.
+- `quantize` copies its input and rounds cumulative durations half up.
 
 ### Added
 
-- Device-resident encoder snapshots and exact indexed lookup for Float64
-  KernelAbstractions backends, with an explicit full scan option.
-- Opt-in ABJ2 bit packing for symbol IDs, quantized columns and exact
-  durations. The default writer keeps ABJ1 compatibility.
-- Shared in-place bucket sorting and label buffers for threaded aggregation.
-
-- Prepared encoder snapshots, optional exact durations, ABJ1 archives and
-  deterministic parallel sorting and aggregation for independent widths.
-- Explicit Beef dataset loading, KernelAbstractions lookup, custom clustering
-  callbacks, fastQABBA and fastXABBA presets, and optional Python adapters for FAISS and trusted v1 pickles.
-- A Pkg test workspace, Aqua checks and CPU backend extension CI.
-
-- Native radius aggregation, five sorting modes, custom alphabets, fill
-  policies, partitioned compression, interpolation and patch utilities.
-- JABBA, sampled k-means, QABBA and XABBA. Reusable fitted models, integer
-  codebooks, threaded batches, multichannel layouts and storage estimates.
-- Optional JSON extension. Python single-series v1 and Julia joint v2
-  dictionaries have distinct schemas.
-- Offline reference tests, examples, benchmarks and executable documentation.
+- Radius aggregation with five sorting modes, custom alphabets, missing-value policies and partitioned compression.
+- Shared codebooks for JABBA, QABBA and XABBA, sampled k-means, custom clustering callbacks and the fastQABBA and fastXABBA presets.
+- Threaded aggregation for independent duration groups, prepared search indexes and reusable buffers for `transform!`, `inverse_transform!` and `reconstruct!`.
+- Optional KernelAbstractions support for device segmentation, nearest-center search, interpolation and CPU/GPU selection.
+- Exact segment durations, ABJ1 archives, ABJ2 bit packing, ABJ3 Huffman coding and blockwise ABS1 streams.
+- JSON codebook exchange, Beef dataset loading, FAISS adapters and conversion of trusted single-series pickles.
+- A Pkg test workspace, offline reference fixtures, Aqua checks and executable documentation.
 
 ### Fixed
 
-- Module loading on Julia 1.13, constant signals, shared model state,
-  nonzero starts, zero-length segments, noncontiguous labels and tests
-  that previously rewrote tracked data.
+- Independent models retain their own scaling and starting values.
+- Compression and decoding handle constant signals, nonzero starts and noncontiguous labels. Invalid inputs and zero-length segments raise errors.
+- The package loads on Julia 1.13. Tests no longer overwrite tracked files.

@@ -1,6 +1,5 @@
 # API reference
 
-
 ```@docs
 ABBAj.fit_transform
 ABBAj.inverse_transform
@@ -23,6 +22,13 @@ ABBAj.fastQABBA
 ABBAj.fastXABBA
 ABBAj.fit
 ABBAj.transform
+ABBAj.CodecWorkspace
+ABBAj.transform!
+ABBAj.inverse_transform!
+ABBAj.reconstruct!
+ABBAj.execution_path
+ABBAj.compress_stream
+ABBAj.decompress_stream
 ABBAj.Fitted
 ABBAj.EncodedBatch
 ABBAj.PreparedEncoder

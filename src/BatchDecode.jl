@@ -76,9 +76,7 @@ end
 """
     inverse_transform(batch, fitted, starts=batch.starts; n_jobs=1, restore_shape=:auto)
 
-Decode rows independently. With :auto, tensors regain their original shape,
-matrices with changed durations return vectors of rows, and chunks concatenate.
-Use true to force the original dense shape, or false to avoid padding/trimming.
+Decode rows independently. With :auto, tensors regain their original shape, matrices with changed durations return vectors of rows, and chunks concatenate. Use true to force the original dense shape, or false to avoid padding/trimming.
 """
 function inverse_transform(batch::EncodedBatch, m::Fitted, starts::AbstractVector=batch.starts;
                            n_jobs=1, restore_shape=:auto)

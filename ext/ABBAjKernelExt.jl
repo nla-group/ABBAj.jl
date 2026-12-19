@@ -138,4 +138,5 @@ function ABBAj.transform(enc::PreparedEncoder{F,I},x::AbstractArray;
     batch = ABBAj.assemble_batch(rows,symbols,p,counts,starts,shape,m.options.last_dim,exact_lengths)
     return batch,starts
 end
+include("Pipeline.jl")
 end

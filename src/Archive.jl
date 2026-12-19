@@ -1,5 +1,6 @@
 # Explicit little-endian formats independent of Julia Serialization.
 include("BitPacking.jl")
+include("Huffman.jl")
 using CRC32c: crc32c
 
 const FILL_CODES = (:error,:zero,:mean,:median,:ffill,:bfill)
@@ -61,15 +62,12 @@ function checked_layout(b,limit)
     end
 end
 
-function archive_bytes(b,m,packed)
-    checked_layout(b,typemax(Int))
+function write_header(io,m,shape,n,exact,packed)
     cfg,q = m.options,m.parameters
-    require_archive(b.last_dim == cfg.last_dim && all(!isempty,b.rows))
-    io = IOBuffer()
     kind = cfg isa JointConfig{:joint} ? 1 : cfg isa JointConfig{:quantized} ? 2 : 3
-    flags = Int(b.last_dim) + 2*Int(cfg.trim_method==:pad) + 4*Int(!isnothing(b.durations))
-    write(io,packed ? "ABJ2" : "ABJ1",UInt8(kind),UInt8(flags),UInt8(length(b.shape)),UInt8(findfirst(==(cfg.fillm),FILL_CODES)))
-    for d in b.shape
+    flags = Int(cfg.last_dim) + 2*Int(cfg.trim_method==:pad) + 4*Int(exact)
+    write(io,packed ? "ABJ2" : "ABJ1",UInt8(kind),UInt8(flags),UInt8(length(shape)),UInt8(findfirst(==(cfg.fillm),FILL_CODES)))
+    for d in shape
         putle(io,UInt64(d))
     end
     putle(io,cfg.tol)
@@ -80,7 +78,7 @@ function archive_bytes(b,m,packed)
     chars = ordered_chars(q)
     k = length(chars)
     putle(io,UInt32(k))
-    putle(io,UInt32(length(b)))
+    putle(io,UInt32(n))
     for c in chars
         putle(io,UInt32(c))
     end
@@ -92,7 +90,15 @@ function archive_bytes(b,m,packed)
             putle(io,v)
         end
     end
-    write_rows(io,b,q.hashmap,idtype(k),packed)
+end
+
+function archive_bytes(b,m,packed)
+    checked_layout(b,typemax(Int))
+    require_archive(b.last_dim == m.options.last_dim && all(!isempty,b.rows))
+    io = IOBuffer()
+    write_header(io,m,b.shape,length(b),!isnothing(b.durations),packed)
+    lookup = m.parameters.hashmap
+    write_rows(io,b,lookup,idtype(length(lookup)),packed)
     data = take!(io)
     return append!(data,reinterpret(UInt8,[htol(crc32c(data))]))
 end
@@ -119,10 +125,14 @@ function write_rows(io,b,lookup,::Type{T},packed) where T
     end
 end
 
-"""Write a joint batch to an IO or file and return its byte count.
-Use packed=true for ABJ2 bit packing. The default writes the compatible ABJ1 format."""
-function save_archive(dest,b::EncodedBatch,m::Fitted;packed::Bool=false)
-    bytes = archive_bytes(b,m,packed)
+"""Write a joint batch to an IO or file and return its byte count. Use packed=true for ABJ2 or entropy=:huffman for ABJ3. With entropy=:auto choose the smaller of ABJ2 and ABJ3. The default writes compatible ABJ1."""
+function save_archive(dest,b::EncodedBatch,m::Fitted;packed::Bool=false,entropy=:none)
+    bytes = archive_bytes(b,m,packed || entropy !== :none)
+    payload = entropy_payload(bytes,entropy,8)
+    if !isnothing(payload)
+        bytes = vcat(codeunits("ABJ3"),payload)
+        append!(bytes,reinterpret(UInt8,[htol(crc32c(bytes))]))
+    end
     return write(dest,bytes)
 end
 save_archive(dest,b::EncodedBatch,enc::PreparedEncoder;kwargs...) =
@@ -195,7 +205,7 @@ function read_rows(io,n,chars,exact,book,limit,::Type{T},packed) where T
     return rows,starts,durations
 end
 
-function parse_archive(io,limit)
+function read_header(io)
     magic = read(io,4)
     packed = magic == codeunits("ABJ2")
     require_archive(packed || magic == codeunits("ABJ1"))
@@ -226,22 +236,38 @@ function parse_archive(io,limit)
               trim_method=flags & 2 == 0 ? :keep_ends : :pad,
               partition=partition==0 ? nothing : partition,
               partition_rate=rate==0 ? nothing : rate,bits_for_len=lb,bits_for_inc=vb)
-    rows,starts,durations = read_rows(io,n,chars,flags & 4 != 0,book,limit,idtype(k),packed)
-    require_archive(eof(io))
-    batch = EncodedBatch(rows,starts,shape,cfg.last_dim,durations)
-    checked_layout(batch,limit)
-    return batch,Fitted(cfg,q,a)
+    return Fitted(cfg,q,a),book,chars,shape,n,flags & 4 != 0,packed
 end
 
-"""Read (batch, fitted) from an ABJ1 or ABJ2 archive. Validate checksum and size limits before decoding."""
+function parse_archive(io,limit)
+    m,book,chars,shape,n,exact,packed = read_header(io)
+    rows,starts,durations = read_rows(io,n,chars,exact,book,limit,idtype(length(chars)),packed)
+    require_archive(eof(io))
+    batch = EncodedBatch(rows,starts,shape,m.options.last_dim,durations)
+    checked_layout(batch,limit)
+    return batch,m
+end
+
+startswith_bytes(data,s) = length(data)>=ncodeunits(s) && view(data,1:ncodeunits(s))==codeunits(s)
+
+function verify_crc!(bytes)
+    expected = ltoh(only(reinterpret(UInt32,bytes[end-3:end])))
+    resize!(bytes,length(bytes)-4)
+    require_archive(crc32c(bytes)==expected)
+end
+
+"""Read (batch, fitted) from an ABJ1, ABJ2 or ABJ3 archive. Validate checksum and size limits before decoding."""
 function load_archive(io::IO; max_bytes::Int=256*1024^2, max_samples::Int=50_000_000)
     require_archive(0 < max_bytes < typemax(Int) && max_samples > 0)
     bytes = read(io,max_bytes+1)
     require_archive(8 <= length(bytes) <= max_bytes)
-    expected = ltoh(only(reinterpret(UInt32,bytes[end-3:end])))
-    resize!(bytes,length(bytes)-4)
-    require_archive(crc32c(bytes)==expected)
+    verify_crc!(bytes)
     try
+        if startswith_bytes(bytes,"ABJ3")
+            bytes = unhuffman(seek(IOBuffer(bytes),4),max_bytes)
+            require_archive(length(bytes)>=8 && startswith_bytes(bytes,"ABJ2"))
+            verify_crc!(bytes)
+        end
         return parse_archive(IOBuffer(bytes),max_samples)
     catch e
         e isa Union{EOFError,InexactError,OverflowError} || rethrow()
