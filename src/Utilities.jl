@@ -11,6 +11,7 @@ end
 
 Estimate logical payload in bits, excluding framing, alphabet and shape metadata.
 Default labels occupy at least one byte. Packed columns each store two Float64 parameters.
+Use the byte count returned by `save_archive` for actual ABJ1 or ABJ2 storage.
 """
 function compute_storage(symbols,m::Model; bits_for_len=64, bits_for_inc=64,
                          bits_for_ts=64, symbol_bits=max(8,ndigits(length(m.hashmap)-1;base=2)))

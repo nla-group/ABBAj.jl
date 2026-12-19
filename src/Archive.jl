@@ -1,27 +1,34 @@
-# ABJ1 is an explicitly little-endian data format, independent of Julia Serialization.
+# Explicit little-endian formats independent of Julia Serialization.
+include("BitPacking.jl")
 using CRC32c: crc32c
 
 const FILL_CODES = (:error,:zero,:mean,:median,:ffill,:bfill)
 putle(io,x) = write(io,htol(x))
 getle(io,T) = ltoh(read(io,T))
-require_archive(ok) = ok || throw(ArgumentError("invalid or inconsistent ABJ1 archive"))
+require_archive(ok) = ok || throw(ArgumentError("invalid or inconsistent ABJ archive"))
 idtype(k) = k <= 256 ? UInt8 : k <= 65536 ? UInt16 : UInt32
 
-function write_column(io,q)
+function write_column(io,q,packed)
     write(io,UInt8(q.bits))
     putle(io,q.scale)
     putle(io,q.offset)
+    if packed
+        bound = Int64(1) << (q.bits-1)
+        require_archive(all(c -> -bound <= c < bound,q.codes))
+        return pack_stream(io,q.codes,q.bits)
+    end
     for code in q.codes
         putle(io,code)
     end
 end
 
-function read_column(io,k)
+function read_column(io,k,packed)
     bits = checkbits(Int(read(io,UInt8)))
     scale,offset = getle(io,Float64),getle(io,Float64)
     T = bits <= 8 ? Int8 : bits <= 16 ? Int16 : Int32
-    require_archive(isfinite(scale) && scale >= 0 && isfinite(offset) && k*sizeof(T) <= bytesavailable(io))
-    codes = [getle(io,T) for _ in 1:k]
+    need = packed ? packed_size(k,bits) : k*sizeof(T)
+    require_archive(isfinite(scale) && scale >= 0 && isfinite(offset) && need <= bytesavailable(io))
+    codes = packed ? unpack_signed(io,k,bits,T) : [getle(io,T) for _ in 1:k]
     bound = Int64(1) << (bits-1)
     require_archive(all(x -> -bound <= x < bound,codes))
     return QuantizedColumn(codes,scale,offset,bits)
@@ -54,14 +61,14 @@ function checked_layout(b,limit)
     end
 end
 
-function archive_bytes(b,m)
+function archive_bytes(b,m,packed)
     checked_layout(b,typemax(Int))
     cfg,q = m.options,m.parameters
     require_archive(b.last_dim == cfg.last_dim && all(!isempty,b.rows))
     io = IOBuffer()
     kind = cfg isa JointConfig{:joint} ? 1 : cfg isa JointConfig{:quantized} ? 2 : 3
     flags = Int(b.last_dim) + 2*Int(cfg.trim_method==:pad) + 4*Int(!isnothing(b.durations))
-    write(io,"ABJ1",UInt8(kind),UInt8(flags),UInt8(length(b.shape)),UInt8(findfirst(==(cfg.fillm),FILL_CODES)))
+    write(io,packed ? "ABJ2" : "ABJ1",UInt8(kind),UInt8(flags),UInt8(length(b.shape)),UInt8(findfirst(==(cfg.fillm),FILL_CODES)))
     for d in b.shape
         putle(io,UInt64(d))
     end
@@ -78,45 +85,48 @@ function archive_bytes(b,m)
         putle(io,UInt32(c))
     end
     if q isa PackedBook
-        write_column(io,q.lengths)
-        write_column(io,q.values)
+        write_column(io,q.lengths,packed)
+        write_column(io,q.values,packed)
     else
         for v in q.centers
             putle(io,v)
         end
     end
-    write_rows(io,b,q.hashmap,idtype(k))
+    write_rows(io,b,q.hashmap,idtype(k),packed)
     data = take!(io)
     return append!(data,reinterpret(UInt8,[htol(crc32c(data))]))
 end
 
-function write_rows(io,b,lookup,::Type{T}) where T
+function symbol_id(lookup,c)
+    id = get(lookup,c,0)
+    require_archive(1 <= id <= length(lookup))
+    return id-1
+end
+
+function write_rows(io,b,lookup,::Type{T},packed) where T
+    bits = label_bits(length(lookup))
     for i in eachindex(b)
         putle(io,b.starts[i])
         putle(io,UInt32(length(b[i])))
-        for c in b[i]
-            id = get(lookup,c,0)
-            require_archive(id > 0)
-            putle(io,T(id-1))
-        end
-        if !isnothing(b.durations)
-            for w in b.durations[i]
-                while w >= 128
-                    write(io,UInt8((w & 127) | 128))
-                    w >>= 7
-                end
-                write(io,UInt8(w))
+        if packed
+            pack_stream(io,(symbol_id(lookup,c) for c in b[i]),bits)
+        else
+            for c in b[i]
+                putle(io,T(symbol_id(lookup,c)))
             end
         end
+        isnothing(b.durations) || write_durations(io,b.durations[i],packed)
     end
 end
 
-"""Write a self-contained ABJ1 joint batch to an IO or file. Return the actual byte count."""
-function save_archive(dest,b::EncodedBatch,m::Fitted)
-    bytes = archive_bytes(b,m)
+"""Write a joint batch to an IO or file and return its byte count.
+Use packed=true for ABJ2 bit packing. The default writes the compatible ABJ1 format."""
+function save_archive(dest,b::EncodedBatch,m::Fitted;packed::Bool=false)
+    bytes = archive_bytes(b,m,packed)
     return write(dest,bytes)
 end
-save_archive(dest,b::EncodedBatch,enc::PreparedEncoder) = save_archive(dest,b,enc.model)
+save_archive(dest,b::EncodedBatch,enc::PreparedEncoder;kwargs...) =
+    save_archive(dest,b,enc.model;kwargs...)
 
 function read_width(io)
     value = 0
@@ -131,7 +141,21 @@ function read_width(io)
     throw(ArgumentError("invalid segment duration"))
 end
 
-function read_rows(io,n,chars,exact,book,limit,::Type{T}) where T
+# Accumulate duration while decoding IDs. A second pass over the symbols
+# would require a dictionary lookup per sample in an approximate archive.
+function read_labels!(io,row,bits,chars,centers)
+    total = Ref(0.0)
+    unpack_stream!(io,row,bits) do raw
+        require_archive(raw < length(chars))
+        id = Int(raw)+1
+        total[] += centers[id,1]
+        chars[id]
+    end
+    return total[]
+end
+
+function read_rows(io,n,chars,exact,book,limit,::Type{T},packed) where T
+    bits = label_bits(length(chars))
     require_archive(0 < n <= bytesavailable(io) ÷ 13 && n <= limit ÷ 2)
     rows = Vector{Vector{Char}}(undef,n)
     starts = Vector{Float64}(undef,n)
@@ -140,20 +164,26 @@ function read_rows(io,n,chars,exact,book,limit,::Type{T}) where T
     for i in 1:n
         starts[i] = getle(io,Float64)
         count = Int(getle(io,UInt32))
-        require_archive(0 < count <= bytesavailable(io) ÷ sizeof(T) && count < remaining)
+        require_archive(0 < count < remaining)
+        need = packed ? packed_size(count,bits) : Base.Checked.checked_mul(count,sizeof(T))
+        require_archive(need <= bytesavailable(io))
         row = Vector{Char}(undef,count)
         total = 0.0
-        for j in 1:count
-            id = Int(getle(io,T))+1
-            require_archive(1 <= id <= length(chars))
-            row[j] = chars[id]
-            total += book.centers[id,1]
+        if packed
+            total = read_labels!(io,row,bits,chars,book.centers)
+        else
+            for j in 1:count
+                id = Int(getle(io,T))+1
+                require_archive(1 <= id <= length(chars))
+                row[j] = chars[id]
+                total += book.centers[id,1]
+            end
         end
         rows[i] = row
         if exact
-            durations[i] = [read_width(io) for _ in 1:count]
+            durations[i] = read_durations(io,count,packed)
             for w in durations[i]
-                require_archive(w < remaining)
+                require_archive(0 < w < remaining)
                 remaining -= w
             end
         else
@@ -166,7 +196,9 @@ function read_rows(io,n,chars,exact,book,limit,::Type{T}) where T
 end
 
 function parse_archive(io,limit)
-    require_archive(read(io,4)==codeunits("ABJ1"))
+    magic = read(io,4)
+    packed = magic == codeunits("ABJ2")
+    require_archive(packed || magic == codeunits("ABJ1"))
     kind,flags,rank,fillcode = (Int(read(io,UInt8)) for _ in 1:4)
     require_archive(kind in 1:3 && flags <= 7 && rank <= 32 && fillcode in eachindex(FILL_CODES))
     shape = Tuple(Int(getle(io,UInt64)) for _ in 1:rank)
@@ -182,7 +214,7 @@ function parse_archive(io,limit)
         q = Model([getle(io,Float64) for _ in 1:k, _ in 1:2],lookup)
         lb,vb = 8,16
     else
-        q = PackedBook(read_column(io,k),read_column(io,k),lookup)
+        q = PackedBook(read_column(io,k,packed),read_column(io,k,packed),lookup)
         lb,vb = q.lengths.bits,q.values.bits
         require_archive(all(>=(1-1e-10),dequantize(q.lengths)))
     end
@@ -194,14 +226,14 @@ function parse_archive(io,limit)
               trim_method=flags & 2 == 0 ? :keep_ends : :pad,
               partition=partition==0 ? nothing : partition,
               partition_rate=rate==0 ? nothing : rate,bits_for_len=lb,bits_for_inc=vb)
-    rows,starts,durations = read_rows(io,n,chars,flags & 4 != 0,book,limit,idtype(k))
+    rows,starts,durations = read_rows(io,n,chars,flags & 4 != 0,book,limit,idtype(k),packed)
     require_archive(eof(io))
     batch = EncodedBatch(rows,starts,shape,cfg.last_dim,durations)
     checked_layout(batch,limit)
     return batch,Fitted(cfg,q,a)
 end
 
-"""Read (batch, fitted) from an ABJ1 archive. Validate checksum and size limits before decoding."""
+"""Read (batch, fitted) from an ABJ1 or ABJ2 archive. Validate checksum and size limits before decoding."""
 function load_archive(io::IO; max_bytes::Int=256*1024^2, max_samples::Int=50_000_000)
     require_archive(0 < max_bytes < typemax(Int) && max_samples > 0)
     bytes = read(io,max_bytes+1)
@@ -213,7 +245,7 @@ function load_archive(io::IO; max_bytes::Int=256*1024^2, max_samples::Int=50_000
         return parse_archive(IOBuffer(bytes),max_samples)
     catch e
         e isa Union{EOFError,InexactError,OverflowError} || rethrow()
-        throw(ArgumentError("invalid ABJ1 field or truncated data"))
+        throw(ArgumentError("invalid archive field or truncated data"))
     end
 end
 load_archive(path::AbstractString; kwargs...) = open(io -> load_archive(io;kwargs...),path)

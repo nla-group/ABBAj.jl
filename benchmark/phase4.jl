@@ -40,10 +40,10 @@ function benchmark(io,root,name,cfg,x,y,previous,devices)
     @assert b.rows == threaded[1].rows && centers(m) == centers(threaded[2])
     ref = transform(m,y)
     query = first(ref)
-    function emit(f,stage,device="CPU";bytes="",ratio="",rmse="",changed="")
+    function emit(f,stage,device="CPU";bytes="",ratio="",rmse="",changed="",resident="")
         times = measure(f)
         row = (name,device,stage,length(y),sum(length,query),size(centers(m),1),
-               times...,bytes,ratio,rmse,changed)
+               times...,bytes,ratio,rmse,changed,resident)
         println(io,join(row,','))
         flush(io)
     end
@@ -94,7 +94,7 @@ function device_bench(emit,backend,m,y,ref,name,previous,jobs)
         enc = build()
         repeat = () -> transform(enc,y)
         @assert repeat() == ref
-        emit(build,"build_"*string(mode),name)
+        emit(build,"build_"*string(mode),name;resident=sizeof(first(enc.index.arrays)))
         emit(repeat,"reuse_"*string(mode),name)
         if mode == :indexed
             threaded = () -> transform(enc,y;n_jobs=jobs)
@@ -109,7 +109,7 @@ function run(data,root,stage,devices)
     mkpath(root)
     println("Julia ",VERSION," threads=",Threads.nthreads()," samples=15")
     open(joinpath(root,"metrics.csv"),"w") do io
-        println(io,"case,device,phase,points,symbols,centers,median_ms,min_ms,max_ms,alloc_bytes,calls_per_sample,file_bytes,ratio,clock_rmse,changed_rows")
+        println(io,"case,device,phase,points,symbols,centers,median_ms,min_ms,max_ms,alloc_bytes,calls_per_sample,file_bytes,ratio,clock_rmse,changed_rows,resident_bytes")
         for (name,input,alg,n,tol,bits) in (
                 ("beef","beef",XABBA,470,.0005,(8,16)),
                 ("bits","beef",QABBA,470,.0005,(5,11)),

@@ -57,6 +57,16 @@ across calls. Calling transform on a mutable fitted book rebuilds the index.
 The test suite checks indexed results against exhaustive lookup, including
 equal distances, duplicate centers and extreme values.
 
+For the device and archive comparison, run `benchmark/phase4.jl` as
+described in `benchmark/README.md`. The 15-sample medians separate
+preparation, one-shot and repeated transforms. GPU timings include host
+work and synchronization. Julia allocations exclude GPU storage. The
+resident byte column counts only the persistent device array payload.
+Archive timings measure in-memory serialization and parsing. Compression
+ratios use complete files on disk. Reconstruction error compares samples
+on the original clock, extending a short row with its last value and
+truncating a long one. Inspect changed row counts alongside this error.
+
 ## Compatibility scope
 
 Julia 1.10 is the minimum. The optional kernel extension supports

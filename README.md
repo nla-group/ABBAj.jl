@@ -88,10 +88,15 @@ test = [cos(i/6+j) for j in 1:3, i in 1:256]
 enc = prepare_encoder(fit(XABBA(tol=.001,alpha=.1),train; n_jobs=2))
 batch, starts = transform(enc,test; exact_lengths=true)
 io = IOBuffer()
-bytes = save_archive(io,batch,enc)
+bytes = save_archive(io,batch,enc; packed=true)
 stored, model = load_archive(seekstart(io))
 @assert size(inverse_transform(stored,model)) == size(test)
 ```
+
+Use `packed=true` for ABJ2 bit streams. The default writes ABJ1 and the
+reader accepts either format. For repeated Float64 device lookup, load
+KernelAbstractions and use `prepare_encoder(backend, model; search=:auto)`.
+See the [GPU, archive and memory measurements](benchmark/PHASE4.zh.md).
 
 Exact durations cost additional bytes. The default keeps the existing
 symbol-only timing behavior. See [archives and acceleration](docs/src/archives.md)

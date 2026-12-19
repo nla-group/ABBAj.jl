@@ -13,6 +13,12 @@
 
 ### Added
 
+- Device-resident encoder snapshots and exact indexed lookup for Float64
+  KernelAbstractions backends, with an explicit full scan option.
+- Opt-in ABJ2 bit packing for symbol IDs, quantized columns and exact
+  durations. The default writer keeps ABJ1 compatibility.
+- Shared in-place bucket sorting and label buffers for threaded aggregation.
+
 - Prepared encoder snapshots, optional exact durations, ABJ1 archives and
   deterministic parallel sorting and aggregation for independent widths.
 - Explicit Beef dataset loading, KernelAbstractions lookup, custom clustering

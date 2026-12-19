@@ -92,3 +92,39 @@ After generating the inputs, run
 This measures real ABJ1 files on held-out observations, checks serial and
 threaded symbol equivalence and compares repeated 128-point transforms
 against an explicit snapshot. See [the follow-up report](NEXT.zh.md).
+
+## Device lookup, bit packing and shared aggregation buffers
+
+Use the input generation command above. Set `$base` to a separate copy of
+revision `822f816`. Run both commands with the script in the **new**
+checkout. Without OpenCL, omit the final `opencl` argument and use
+`--project=$base` and `--project=.` directly. For the hardware comparison
+prepare two isolated environments, one per revision. Use the same
+Julia, driver, device order, package versions and thread count.
+
+```powershell
+$old = Join-Path $work "old-device"
+$new = Join-Path $work "new-device"
+$setup = 'using Pkg; Pkg.develop(path=only(ARGS)); Pkg.add([PackageSpec(name="OpenCL",version="0.10.12"),PackageSpec(name="KernelAbstractions",version="0.9.48")])'
+julia --project=$old -e $setup $base
+julia --project=$new -e $setup .
+julia --project=$new -t 4 interop/check_opencl.jl
+julia --startup-file=no --project=$old -t 4 benchmark/phase4.jl "$work/data" "$work/p4before" before opencl
+julia --startup-file=no --project=$new -t 4 benchmark/phase4.jl "$work/data" "$work/p4after" after opencl
+julia --startup-file=no --project=. -t 4 benchmark/aggregation_pairs.jl $base "$work/data" "$work/aggregation_pairs.csv"
+```
+
+Each phase writes a row to `metrics.csv` in the corresponding output
+directory. The [combined CSV](phase4.csv) adds a revision column. Empty
+cells indicate inapplicable measurements. The `N` suffix means all Julia
+threads. `fresh` includes upload and lookup. `build` measures creating the
+snapshot. `reuse` excludes its construction. Device timings include CPU
+segmentation, synchronization and data movement. `resident_bytes` counts
+persistent array payload only. `alloc_bytes` measures cumulative Julia
+allocations per call. No process or GPU peak is inferred. Check actual
+archive sizes separately from in-memory read and write timings.
+
+The [paired CSV](aggregation_pairs.csv) alternates version order in the
+same process. It tests the original training segments and a fourfold
+repetition to exercise many ties. Both versions must match serial labels
+and seed order. See the [results and tradeoffs](PHASE4.zh.md).

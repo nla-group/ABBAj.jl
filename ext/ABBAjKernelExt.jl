@@ -3,6 +3,9 @@ using ABBAj
 using KernelAbstractions
 import KernelAbstractions as KA
 
+# Early 0.9 releases do not expose multi-device selection.
+device_ordinal(backend) = isdefined(KA,:device) ? KA.device(backend) : 1
+
 # These arrays belong to one device. No per-query state is shared by callers.
 struct DeviceIndex{B,A}
     backend::B
@@ -39,33 +42,35 @@ end
     return lo
 end
 
-@inline function indexed_id(a,b,widths,starts,values,original)
-    n = length(widths)
-    right = lower_bound(widths,a,1,n+1)
+@inline function indexed_id(a,b,data,n,k)
+    offset = 2n+1
+    right = lower_bound(data,a,1,n+1)
     left = right-1
     best,id = Inf,1
     @inbounds while left >= 1 || right <= n
         # Both halves are monotone in their horizontal lower bound.
-        if right > n || (left >= 1 && a-widths[left] <= widths[right]-a)
+        if right > n || (left >= 1 && a-data[left] <= data[right]-a)
             group = left
             left -= 1
         else
             group = right
             right += 1
         end
-        dx2 = abs2(a-widths[group])
+        dx2 = abs2(a-data[group])
         sqrt(dx2) > best && break
-        lo,stop = starts[group],starts[group+1]
-        mid = lower_bound(values,b,lo,stop)
+        lo = offset + unsafe_trunc(Int,data[n+group])
+        stop = offset + unsafe_trunc(Int,data[n+group+1])
+        mid = lower_bound(data,b,lo,stop)
         # Visit both sides of the insertion point. Strict pruning preserves
         # equal rounded distances, even for repeated quantized coordinates.
         for step in (1,-1)
             j = step == 1 ? mid : mid-1
             while lo <= j < stop
-                d = sqrt(dx2 + abs2(b-values[j]))
+                d = sqrt(dx2 + abs2(b-data[j]))
                 d > best && break
-                if d < best || original[j] < id
-                    best,id = d,original[j]
+                candidate = unsafe_trunc(Int,data[j+k])
+                if d < best || candidate < id
+                    best,id = d,candidate
                 end
                 j += step
             end
@@ -74,10 +79,9 @@ end
     return id
 end
 
-@kernel function indexed_kernel!(ids,@Const(p),@Const(widths),@Const(starts),
-                                 @Const(values),@Const(original))
+@kernel function indexed_kernel!(ids,@Const(p),@Const(data),n,k)
     i = @index(Global,Linear)
-    @inbounds ids[i] = indexed_id(p[i,1],p[i,2],widths,starts,values,original)
+    @inbounds ids[i] = indexed_id(p[i,1],p[i,2],data,n,k)
 end
 
 function upload(backend,src)
@@ -93,10 +97,13 @@ function device_index(backend,c,search)
         arrays = (upload(backend,c),)
     else
         idx = ABBAj.CenterIndex(c)
-        arrays = map(x -> upload(backend,x),(idx.widths,idx.starts,idx.values,idx.ids))
+        # One transfer instead of four. Group offsets and IDs are bounded by
+        # the Unicode alphabet size plus one, hence exact in Float64.
+        data = vcat(idx.widths,idx.starts,idx.values,idx.ids)
+        arrays = (upload(backend,data),length(idx.widths),length(idx.ids))
     end
     synchronize(backend)
-    return DeviceIndex(backend,KA.device(backend),arrays)
+    return DeviceIndex(backend,device_ordinal(backend),arrays)
 end
 
 function ABBAj.prepare_encoder(backend::Backend,m::Fitted;search=:auto)
@@ -117,7 +124,7 @@ function ABBAj.transform(enc::PreparedEncoder{F,I},x::AbstractArray;
                          n_jobs=1,exact_lengths::Bool=false) where {F,I<:DeviceIndex}
     index = enc.index
     backend = index.backend
-    KA.device(backend) == index.ordinal ||
+    device_ordinal(backend) == index.ordinal ||
         throw(ArgumentError("activate the device used to prepare this encoder"))
     m = enc.model
     p,counts,starts,shape,_ = ABBAj.prepare(m.options,x,ABBAj.workers(n_jobs))

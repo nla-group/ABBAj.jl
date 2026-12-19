@@ -30,14 +30,22 @@ The default stores only symbols, starts and layout.
 ```@example archive
 mktempdir() do dir
     path = joinpath(dir,"example.abj")
-    bytes = save_archive(path,batch,enc)
+    legacy = save_archive(IOBuffer(),batch,enc)
+    bytes = save_archive(path,batch,enc; packed=true)
     b, restored = load_archive(path)
     @assert bytes == filesize(path)
     @assert inverse_transform(b,restored) == y
     @assert transform(restored,test)[1] == batch
-    (; bytes, ratio=sizeof(test)/bytes)
+    (; legacy, bytes, ratio=sizeof(test)/bytes)
 end
 ```
+
+The default writer produces ABJ1 for older readers. Pass `packed=true` to
+write ABJ2. The current reader detects both. Packing changes the physical
+representation without changing the symbols, center values or durations.
+A small file can grow slightly due to per-row tags and padding. Compare
+actual bytes with `sizeof(test)` for a dense Float64 matrix. The logical
+estimate from `compute_storage` excludes parts of the file.
 
 The archive contains a joint batch and the inference settings required
 to encode more observations. It preserves integer codebooks, custom
@@ -68,15 +76,38 @@ All multibyte numbers are little-endian. Fields appear in the following order.
   enabled by one positive unsigned LEB128 interval count per ID.
 * A UInt32 CRC32C over every preceding byte ends the file.
 
+### ABJ2 layout
+
+Start with the ABJ1 layout and change the magic to ABJ2. Keep the header,
+alphabet, floating centers and CRC32C. The following streams each start on
+a byte boundary. Append each integer least significant bit first, filling
+the low bits of a byte first. The unused high bits of the last byte must
+be zero. For example, the three-bit values 1, 2, 7, 4 yield bytes D1 09.
+
+* Each quantized column keeps its bit count, scale and offset. Write its
+  signed two's complement codes using exactly the specified 2–32 bits.
+* In a row with alphabet size `k`, store each zero-based ID in
+  `max(1, ndigits(k-1; base=2))` bits. Codes at or above `k` are invalid.
+* If exact durations are enabled, follow the IDs with a UInt8 tag per row.
+  A tag of 1–32 gives the unsigned bit width of each positive duration.
+  Use the bit length of the row maximum when the padded stream fits in
+  the same space as unsigned LEB128 or less. Otherwise, including when
+  the maximum requires more than 32 bits, write tag zero and ABJ1-style
+  unsigned LEB128 values.
+
 ## Training and optional devices
 
 For 16,384 segments or more with multiple Julia threads, norm and
 lexicographic aggregation can partition by duration when scaled widths
 are farther apart than the radius. Each worker sorts and groups independent
-buckets. Seeds are merged by the original stable order. Overlapping
-durations, unsupported orderings, small batches and ambiguous boundary
-matches use the serial aggregation path. Threaded fitting needs additional
-temporary memory. Benchmark on your own inputs.
+buckets in disjoint spans of a shared permutation. Workers read the
+original features directly. The bucket ID buffer is reused for seed
+ownership and final labels. Groups with at least 2,048 nonnegative
+Float64 norms use stable byte-wise radix sorting. This step borrows the
+label buffer before any groups write labels. Smaller groups and
+lexicographic ordering use comparison sorting. Ties use the original index. Overlapping
+durations, more than 1,024 groups, unsupported orderings, small batches
+and ambiguous boundary matches use the serial aggregation path.
 
 After installing KernelAbstractions and a device package in the calling
 environment, pass the device backend as the first argument to transform.
@@ -84,13 +115,32 @@ environment, pass the device backend as the first argument to transform.
 ```julia
 using ABBAj, KernelAbstractions, OpenCL
 backend = OpenCLBackend()
-batch, starts = transform(backend,m,test; exact_lengths=true)
+gpu = prepare_encoder(backend,m; search=:auto)
+batch, starts = transform(gpu,test; n_jobs=4,exact_lengths=true)
+@assert batch.rows == transform(m,test)[1].rows
+# A single call can build and upload a temporary index.
+once, _ = transform(backend,m,test; search=:indexed)
 ```
 
-Input and output are host arrays. Segmentation runs on the CPU and lookup
-uses a Float64 kernel with an exhaustive scan per segment. The backend must
-support Float64. Transfers and compilation may dominate. The CPU index
-is normally preferable for small jobs. Run `include("test/kernel.jl")`
+Keep the same device and context active while using a prepared encoder.
+Its snapshot owns the device storage. Drop references when finished and
+let the backend reclaim it. To change devices, prepare a new encoder.
+Loading an archive restores a host model suitable for a fresh upload.
+
+* `search=:auto` scans fewer than 32 centers and indexes larger books.
+  Force `:scan` or `:indexed` to compare on a specific device.
+* The index packs sorted durations, group offsets, sorted values and
+  original IDs into one Float64 buffer for a single upload. Offsets and
+  IDs fit exactly. For each query, the kernel visits duration groups by
+  distance, starting each value search at its binary insertion point.
+  Strict distance bounds retain ties in original center order.
+* Only nearest-center lookup runs on the device. CPU segmentation uses
+  `n_jobs`. Each call transfers features and returns IDs to the host.
+  The backend must support Float64. Compilation, synchronization and
+  transfers can outweigh the saved work. Compare with threaded CPU
+  encoding on your actual batch size.
+
+Run `include("test/kernel.jl")`
 from the repository root and then `check_backend(backend)` to test against
 the ordinary CPU lookup. A CPU kernel check alone does not validate a GPU.
 The optional `interop/check_opencl.jl` script enumerates the actual OpenCL

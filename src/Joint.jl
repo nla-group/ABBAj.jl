@@ -273,7 +273,16 @@ function ordered_chars(book)
     return chars
 end
 
-"""Build an encoder snapshot once for repeated transform calls. Treat it as read-only."""
+"""
+    prepare_encoder(model)
+    prepare_encoder(backend, model; search=:auto)
+
+Build a read-only snapshot for repeated `transform(encoder, x)` calls.
+With KernelAbstractions loaded, the backend overload keeps the codebook on
+the active Float64 device. Choose `:indexed` for exact pruning or `:scan` for
+exhaustive search. The default switches to indexing at 32 centers. Keep the
+same device active and rebuild the snapshot after fitting a new model.
+"""
 function prepare_encoder(m::Fitted)
     snapshot = deepcopy(m)
     book = unpack(snapshot.parameters)
