@@ -1,8 +1,16 @@
 module ABBAjKernelExt
 using ABBAj
 using KernelAbstractions
+import KernelAbstractions as KA
 
-@kernel function nearest_kernel!(ids,@Const(p),@Const(c))
+# These arrays belong to one device. No per-query state is shared by callers.
+struct DeviceIndex{B,A}
+    backend::B
+    ordinal::Int
+    arrays::A
+end
+
+@kernel function scan_kernel!(ids,@Const(p),@Const(c))
     i = @index(Global,Linear)
     @inbounds begin
         a,b = p[i,1],p[i,2]
@@ -18,18 +26,107 @@ using KernelAbstractions
     end
 end
 
-function ABBAj.transform(backend::Backend,m::Fitted,x::AbstractArray;
-                         n_jobs=1,exact_lengths::Bool=false)
-    p,counts,starts,shape,_ = ABBAj.prepare(m.options,x,ABBAj.workers(n_jobs))
-    book = ABBAj.unpack(m.parameters)
-    ids = allocate(backend,Int,size(p,1))
-    gp = allocate(backend,Float64,size(p))
-    gc = allocate(backend,Float64,size(book.centers))
-    copyto!(gp,p)
-    copyto!(gc,book.centers)
-    nearest_kernel!(backend,256)(ids,gp,gc;ndrange=length(ids))
+# Half-open bounds avoid allocating slices or constructing an ordering on device.
+@inline function lower_bound(x,v,lo,stop)
+    while lo < stop
+        mid = (lo+stop) >>> 1
+        if @inbounds(x[mid]) < v
+            lo = mid+1
+        else
+            stop = mid
+        end
+    end
+    return lo
+end
+
+@inline function indexed_id(a,b,widths,starts,values,original)
+    n = length(widths)
+    right = lower_bound(widths,a,1,n+1)
+    left = right-1
+    best,id = Inf,1
+    @inbounds while left >= 1 || right <= n
+        # Both halves are monotone in their horizontal lower bound.
+        if right > n || (left >= 1 && a-widths[left] <= widths[right]-a)
+            group = left
+            left -= 1
+        else
+            group = right
+            right += 1
+        end
+        dx2 = abs2(a-widths[group])
+        sqrt(dx2) > best && break
+        lo,stop = starts[group],starts[group+1]
+        mid = lower_bound(values,b,lo,stop)
+        # Visit both sides of the insertion point. Strict pruning preserves
+        # equal rounded distances, even for repeated quantized coordinates.
+        for step in (1,-1)
+            j = step == 1 ? mid : mid-1
+            while lo <= j < stop
+                d = sqrt(dx2 + abs2(b-values[j]))
+                d > best && break
+                if d < best || original[j] < id
+                    best,id = d,original[j]
+                end
+                j += step
+            end
+        end
+    end
+    return id
+end
+
+@kernel function indexed_kernel!(ids,@Const(p),@Const(widths),@Const(starts),
+                                 @Const(values),@Const(original))
+    i = @index(Global,Linear)
+    @inbounds ids[i] = indexed_id(p[i,1],p[i,2],widths,starts,values,original)
+end
+
+function upload(backend,src)
+    dst = allocate(backend,eltype(src),size(src))
+    copyto!(dst,src)
+    return dst
+end
+
+function device_index(backend,c,search)
+    search in (:auto,:scan,:indexed) || throw(ArgumentError("expected :auto, :scan or :indexed"))
+    KA.supports_float64(backend) || throw(ArgumentError("device must support Float64"))
+    if search == :scan || (search == :auto && size(c,1) < 32)
+        arrays = (upload(backend,c),)
+    else
+        idx = ABBAj.CenterIndex(c)
+        arrays = map(x -> upload(backend,x),(idx.widths,idx.starts,idx.values,idx.ids))
+    end
     synchronize(backend)
-    symbols = ABBAj.ordered_chars(book)[Array(ids)]
+    return DeviceIndex(backend,KA.device(backend),arrays)
+end
+
+function ABBAj.prepare_encoder(backend::Backend,m::Fitted;search=:auto)
+    snapshot = deepcopy(m)
+    book = ABBAj.unpack(snapshot.parameters)
+    index = device_index(backend,book.centers,search)
+    return PreparedEncoder(snapshot,ABBAj.ordered_chars(book),index)
+end
+
+function ABBAj.transform(backend::Backend,m::Fitted,x::AbstractArray;
+                         n_jobs=1,exact_lengths::Bool=false,search=:auto)
+    book = ABBAj.unpack(m.parameters)
+    index = device_index(backend,book.centers,search)
+    return transform(PreparedEncoder(m,ABBAj.ordered_chars(book),index),x;n_jobs,exact_lengths)
+end
+
+function ABBAj.transform(enc::PreparedEncoder{F,I},x::AbstractArray;
+                         n_jobs=1,exact_lengths::Bool=false) where {F,I<:DeviceIndex}
+    index = enc.index
+    backend = index.backend
+    KA.device(backend) == index.ordinal ||
+        throw(ArgumentError("activate the device used to prepare this encoder"))
+    m = enc.model
+    p,counts,starts,shape,_ = ABBAj.prepare(m.options,x,ABBAj.workers(n_jobs))
+    ids = allocate(backend,Int,size(p,1))
+    gp = upload(backend,p)
+    kernel = length(index.arrays) == 1 ? scan_kernel! : indexed_kernel!
+    kernel(backend,256)(ids,gp,index.arrays...;ndrange=length(ids))
+    synchronize(backend)
+    symbols = enc.chars[Array(ids)]
     rows = Vector{Vector{Char}}(undef,length(counts))
     batch = ABBAj.assemble_batch(rows,symbols,p,counts,starts,shape,m.options.last_dim,exact_lengths)
     return batch,starts
