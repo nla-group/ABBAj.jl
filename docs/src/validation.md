@@ -41,6 +41,21 @@ Compare the same Julia version, CPU, thread count and parameters. Avoid
 hard timing thresholds in CI. Thread scheduling overhead can dominate
 small inputs.
 
+For cross-language measurements see `benchmark/README.md` and
+`benchmark/comparison.csv` in the source distribution. The comparison
+uses shared Float64 data, separate joint training and test sets, and
+reports both clock-preserving and duration-normalized reconstruction errors.
+Allocated bytes, retained object sizes, traced peaks and the estimated
+numeric payload measure different things. Use the phase allocation columns
+to compare Julia implementations, not the Python peak columns.
+
+Held-out encoding visits duration groups in increasing order of distance
+and searches sorted values within each group. Equal rounded Euclidean
+distances keep the first original center. Small queries use a direct scan.
+The index is shared by workers for one call and rebuilt on each transform.
+The test suite checks indexed results against exhaustive lookup, including
+equal distances, duplicate centers and extreme values.
+
 ## Compatibility scope
 
 The package targets Julia 1.10 and later 1.x releases. Core routines run

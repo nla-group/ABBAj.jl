@@ -8,6 +8,7 @@ using Statistics: mean, std
 
 include("Codebook.jl")
 include("Quantization.jl")
+include("Nearest.jl")
 include("Joint.jl")
 include("BatchDecode.jl")
 include("Utilities.jl")
@@ -53,6 +54,10 @@ end
 
 """Decode a string or character vector from the first sample in original units."""
 function inverse_transform(symbols, model::Model, start::Real=0.0)
+    if symbols isa Union{AbstractString,AbstractVector{Char}}
+        isfinite(Float64(start)) || throw(ArgumentError("start must be finite"))
+        return decode_row(symbols,model,start,false,true)
+    end
     return inverse_compress(quantize(inverse_digitize(symbols, model)), start)
 end
 

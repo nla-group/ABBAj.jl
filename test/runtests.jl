@@ -106,3 +106,4 @@ include("json.jl")
 
 
 include("compression.jl")
+include("performance.jl")

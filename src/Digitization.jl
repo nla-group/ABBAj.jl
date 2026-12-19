@@ -32,11 +32,17 @@ function alphabet(n, option)
 end
 
 function encode(p, labels, alphabet_set)
-    ids = sort!(unique(labels))
-    index = Dict(id => j for (j,id) in enumerate(ids))
-    chars = alphabet(length(ids), alphabet_set)
-    counts = zeros(Int, length(ids))
-    centers = zeros(length(ids), 2)
+    # Group identifiers from aggregation and k-means lie in 1:n.
+    # Compact any empty clusters in ascending identifier order.
+    index = zeros(Int, maximum(labels))
+    for id in labels
+        index[id] = 1
+    end
+    cumsum!(index,index)
+    n = last(index)
+    chars = alphabet(n, alphabet_set)
+    counts = zeros(Int, n)
+    centers = zeros(n, 2)
     symbols = Vector{Char}(undef, length(labels))
     for (i, id) in enumerate(labels)
         j = index[id]
@@ -68,9 +74,9 @@ function ordering(z, sorting)
     if sorting == "lexi"
         return sortperm(axes(z,1); by=i -> (z[i,1], z[i,2])), z[:,1]
     elseif sorting in ("norm", "2-norm")
-        keys = sqrt.(abs2.(z[:,1]) .+ abs2.(z[:,2]))
+        keys = @views sqrt.(abs2.(z[:,1]) .+ abs2.(z[:,2]))
     elseif sorting == "1-norm"
-        keys = abs.(z[:,1]) .+ abs.(z[:,2])
+        keys = @views abs.(z[:,1]) .+ abs.(z[:,2])
     elseif sorting == "pca"
         if all(i -> z[i,1] == z[1,1] && z[i,2] == z[1,2], axes(z,1))
             return ordering(z, "norm")

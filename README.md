@@ -90,6 +90,10 @@ julia --project=docs docs/make.jl
 
 Tests use local fixtures and require no Python installation. For a
 reproducible reference run, see [validation](docs/src/validation.md).
+For performance comparisons, memory definitions, reconstruction error
+and the full measurements, see [the benchmark guide](benchmark/README.md)
+and [the results in Chinese](benchmark/REPORT.zh.md).
+
 To load the optional JSON extension install JSON.jl 1.x in the calling
 environment and use `using ABBAj, JSON`. The single-series decoder uses
 fABBA schema v1. Joint encoders use an ABBAj-specific schema v2.

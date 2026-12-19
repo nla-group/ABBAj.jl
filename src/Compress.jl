@@ -10,11 +10,22 @@ function nonnegative(x, name)
     return Float64(x)
 end
 
-"""Copy real data and fill missing or NaN values with the specified policy."""
-function fillna(series::AbstractVector, method=:zero)
+function fill_mode(method)
     mode = Symbol(lowercase(String(method)))
     mode in (:error, :zero, :mean, :median, :ffill, :bfill) ||
         throw(ArgumentError("invalid fill method"))
+    return mode
+end
+
+# The segment scanner is read-only. Public fillna always returns an independent copy.
+clean_row(row,method) = fillna(row,method)
+function clean_row(row::AbstractVector{Float64},method)
+    return firstindex(row) == 1 && all(isfinite,row) ? row : fillna(row,method)
+end
+
+"""Copy real data and fill missing or NaN values with the specified policy."""
+function fillna(series::AbstractVector, method=:zero)
+    mode = fill_mode(method)
     all(v -> ismissing(v) || v isa Real, series) || throw(ArgumentError("expected real samples"))
     x = Float64[ismissing(v) ? NaN : v for v in series]
     any(isinf, x) && throw(ArgumentError("infinite sample"))
@@ -46,7 +57,7 @@ function compress(series::AbstractVector; tol=0.5, max_len=-1, fillm=:bfill,
     max_len isa Integer && !(max_len isa Bool) && (max_len == -1 || max_len >= 1) ||
         throw(ArgumentError("max_len must be -1 or a positive integer"))
     t = nonnegative(tol, "tol")
-    x = fillna(series, fillm)
+    x = clean_row(series, fill_mode(fillm))
     limit = max_len == -1 ? length(x) : max_len
     jobs = workers(n_jobs)
     isnothing(partition) && isnothing(partition_rate) && return segments(x,t,limit)
@@ -69,8 +80,7 @@ function residual(x,a,w,slope)
     return err
 end
 
-function segments(x, t, limit)
-    rows = NTuple{3,Float64}[]
+function foreach_segment(emit, x, t, limit)
     a = 1
     while a < length(x)
         # One interval is always exact. Accept it before trying longer segments.
@@ -107,8 +117,16 @@ function segments(x, t, limit)
             besterr = residual(x,a,width,inc/width)
         end
         isfinite(inc) && isfinite(besterr) || throw(ArgumentError("segment overflow"))
-        push!(rows, (Float64(width), inc, besterr))
+        emit(Float64(width), inc, besterr, x[a+width])
         a += width
+    end
+    return nothing
+end
+
+function segments(x, t, limit)
+    rows = NTuple{3,Float64}[]
+    foreach_segment(x,t,limit) do width, inc, err, _
+        push!(rows, (width, inc, err))
     end
     pieces = Matrix{Float64}(undef, length(rows), 3)
     for i in eachindex(rows)

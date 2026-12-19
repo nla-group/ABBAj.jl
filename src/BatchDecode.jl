@@ -1,9 +1,14 @@
-function decode_row(symbols, book, start, endpoint)
+function decode_row(symbols, book, start, endpoint, single=false)
     # Round each cumulative end once. A new accumulator is required per row.
     total = 0.0
     for c in symbols
         idx = get(book.hashmap,c,0)
         idx > 0 || throw(ArgumentError("unknown symbol $c"))
+        if single
+            w = book.centers[idx,1]
+            isfinite(w) && w >= 1 && isfinite(book.centers[idx,2]) ||
+                throw(ArgumentError("pieces must be finite with lengths >= 1"))
+        end
         total += book.centers[idx,1]
     end
     y = Vector{Float64}(undef,Base.Checked.checked_add(1,floor(Int,total+0.5)))
@@ -19,8 +24,15 @@ function decode_row(symbols, book, start, endpoint)
         v = book.centers[idx,2]
         dest = endpoint ? v : y[pos]+v
         step = (endpoint ? dest-y[pos] : v) / width
-        for j in 1:width-1
-            y[pos+j] = y[pos] + step*j
+        # Preserve the arithmetic order of inverse_compress on the single-series path.
+        if single
+            for j in 1:width-1
+                y[pos+j] = y[pos] + (j/width)*v
+            end
+        else
+            for j in 1:width-1
+                y[pos+j] = y[pos] + step*j
+            end
         end
         y[stop] = dest
         pos = stop

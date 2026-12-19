@@ -102,7 +102,7 @@ function split_input(x::AbstractArray, cfg, jobs)
         n = length(x)
         n >= 2 || throw(ArgumentError("need at least two samples"))
         count = partitions(n÷2, cfg.partition, cfg.partition_rate, jobs)
-        values = fillna(x,cfg.fillm)
+        values = Compress.clean_row(x,cfg.fillm)
         width, extra = divrem(n,count)
         # np.array_split puts the extra samples in the first few chunks.
         edge(i) = width*i + min(i,extra)
@@ -111,48 +111,46 @@ function split_input(x::AbstractArray, cfg, jobs)
     ndims(x) >= 2 || throw(ArgumentError("expected a vector, matrix or tensor"))
     width = cfg.last_dim ? size(x,ndims(x)) : length(x)÷size(x,1)
     width >= 2 || throw(ArgumentError("each series needs two or more samples"))
+    # Short strides let the scan consume a matrix directly without a transpose.
+    x isa StridedMatrix && size(x,1) <= 32 && return eachrow(x), size(x)
     return eachcol(reshape(reverse_axes(x), width, :)), size(x)
 end
 reverse_axes(x) = permutedims(x, reverse(ntuple(identity,ndims(x))))
 
-function prepare(cfg::JointConfig{M}, x, n_jobs) where M
-    jobs = workers(n_jobs)
-    rows, shape = split_input(x,cfg,jobs)
-    n = length(rows)
-    pieces = Vector{Matrix{Float64}}(undef,n)
-    starts = Vector{Float64}(undef,n)
+function scan_rows(emit, cfg::JointConfig{M}, rows, shape, jobs) where M
+    starts = Vector{Float64}(undef,length(rows))
     limit = cfg.max_len == -1 ? typemax(Int) : cfg.max_len
-    foreach_job(n,jobs) do i
-        row = length(shape)==1 ? rows[i] : fillna(rows[i],cfg.fillm)
+    foreach_job(length(rows),jobs) do i
+        row = length(shape)==1 ? rows[i] : Compress.clean_row(rows[i],cfg.fillm)
         starts[i] = first(row)
-        p = Compress.segments(row,cfg.tol,limit)
-        if M == :endpoint
-            pos = 1
-            for j in axes(p,1)
-                pos += Int(p[j,1])
-                p[j,2] = row[pos]
-            end
+        Compress.foreach_segment(row,cfg.tol,limit) do width, inc, _, dest
+            emit(i,width,M == :endpoint ? dest : inc)
         end
-        pieces[i] = p
     end
-    return pieces, starts, shape, sum(length,rows)
+    return starts
 end
 
-function nearest(p, centers)
-    result = Vector{Int}(undef,size(p,1))
-    for i in axes(p,1)
-        best, index = Inf, 1
-        a, b = p[i,1], p[i,2]
-        # Use the rounded Euclidean norm and retain the first minimum.
-        @inbounds for j in axes(centers,1)
-            d = sqrt(abs2(a-centers[j,1]) + abs2(b-centers[j,2]))
-            if d < best
-                best, index = d, j
-            end
-        end
-        result[i] = index
+function prepare(cfg, x, jobs)
+    rows, shape = split_input(x,cfg,jobs)
+    return collect_features(cfg,rows,shape,jobs)
+end
+
+function collect_features(cfg,rows,shape,jobs)
+    parts = [NTuple{2,Float64}[] for _ in 1:length(rows)]
+    starts = scan_rows(cfg,rows,shape,jobs) do i, width, value
+        push!(parts[i], (width,value))
     end
-    return result
+    counts = length.(parts)
+    p = Matrix{Float64}(undef,sum(counts),2)
+    offset = 0
+    for part in parts
+        for (j,(width,value)) in enumerate(part)
+            p[offset+j,1] = width
+            p[offset+j,2] = value
+        end
+        offset += length(part)
+    end
+    return p, counts, starts, shape, sum(length,rows)
 end
 
 function cluster_labels(z,cfg,jobs)
@@ -175,9 +173,8 @@ function cluster_labels(z,cfg,jobs)
     return m == n ? result.assignments : nearest(z,permutedims(result.centers))
 end
 
-function train(cfg::JointConfig{M}, pieces, samples, jobs) where M
-    p = length(pieces)==1 ? only(pieces) : reduce(vcat,pieces)
-    z = Digitization.scaled(view(p,:,1:2),cfg.scl)
+function train(cfg::JointConfig{M}, p, samples, jobs) where M
+    z = Digitization.scaled(p,cfg.scl)
     n = size(p,1)
     alpha = cfg.alpha
     if cfg.init == :agg
@@ -210,12 +207,13 @@ Learn a shared codebook and return (encoded_batch, fitted_model).
 The last axis is time by default. A vector of vectors can hold unequal lengths.
 """
 function fit_transform(cfg::JointConfig, x::AbstractArray; n_jobs=1)
-    pieces, starts, shape, samples = prepare(cfg,x,n_jobs)
-    symbols, fitted = train(cfg,pieces,samples,workers(n_jobs))
-    rows = Vector{Vector{Char}}(undef,length(pieces))
+    jobs = workers(n_jobs)
+    pieces, counts, starts, shape, samples = prepare(cfg,x,jobs)
+    symbols, fitted = train(cfg,pieces,samples,jobs)
+    rows = Vector{Vector{Char}}(undef,length(counts))
     offset = 0
     for i in eachindex(rows)
-        count = size(pieces[i],1)
+        count = counts[i]
         rows[i] = symbols[offset+1:offset+count]
         offset += count
     end
@@ -223,19 +221,34 @@ function fit_transform(cfg::JointConfig, x::AbstractArray; n_jobs=1)
 end
 
 """Fit a shared codebook without retaining training samples or starts."""
-fit(cfg::JointConfig, x::AbstractArray; kwargs...) = last(fit_transform(cfg,x; kwargs...))
+function fit(cfg::JointConfig, x::AbstractArray; n_jobs=1)
+    jobs = workers(n_jobs)
+    pieces, _, _, _, samples = prepare(cfg,x,jobs)
+    return last(train(cfg,pieces,samples,jobs))
+end
 
 """Encode held-out data by nearest physical center. Return the batch and its starts."""
 function transform(m::Fitted, x::AbstractArray; n_jobs=1)
-    pieces, starts, shape, _ = prepare(m.options,x,n_jobs)
+    jobs = workers(n_jobs)
+    series, shape = split_input(x,m.options,jobs)
     book = unpack(m.parameters)
     chars = Vector{Char}(undef,length(book.hashmap))
     for (char,id) in book.hashmap
         chars[id] = char
     end
-    rows = Vector{Vector{Char}}(undef,length(pieces))
-    foreach_job(length(rows),n_jobs) do i
-        rows[i] = chars[nearest(pieces[i],book.centers)]
+    c = book.centers
+    index = size(c,1) >= 32 && sum(length,series) >= 128 ? CenterIndex(c) : c
+    return encode_rows(m,series,shape,jobs,chars,index)
+end
+
+function encode_rows(m,series,shape,jobs,chars,index)
+    rows = [Char[] for _ in eachindex(series)]
+    starts = scan_rows(m.options,series,shape,jobs) do i, width, value
+        push!(rows[i], chars[nearest_id(width,value,index)])
+    end
+    # Release excess growth capacity before callers retain the encoded batch.
+    for row in rows
+        sizehint!(row,length(row))
     end
     return EncodedBatch(rows,starts,shape,m.options.last_dim), starts
 end
