@@ -99,6 +99,14 @@ function segments(x, t, limit)
         inc = x[a+width] - x[a]
         isfinite(inc) || throw(ArgumentError("increment overflow"))
         besterr = residual(x,a,width,inc/width)
+        # Large offsets can make the slope and original-unit calculations
+        # disagree at a boundary. Never emit a segment outside its budget.
+        while width > 1 && !(besterr <= t*(width-1) + eps(Float64))
+            width -= 1
+            inc = x[a+width] - x[a]
+            besterr = residual(x,a,width,inc/width)
+        end
+        isfinite(inc) && isfinite(besterr) || throw(ArgumentError("segment overflow"))
         push!(rows, (Float64(width), inc, besterr))
         a += width
     end

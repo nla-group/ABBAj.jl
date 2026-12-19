@@ -3,7 +3,7 @@ export inverse_compress, inverse_digitize, quantize
 
 function checked_pieces(pieces::AbstractMatrix)
     size(pieces,2) >= 2 || throw(ArgumentError("need lengths and increments"))
-    p = Matrix{Float64}(pieces[:,1:2])
+    p = Matrix{Float64}(view(pieces,:,1:2))
     all(isfinite, p) && all(>=(1), view(p,:,1)) ||
         throw(ArgumentError("pieces must be finite with lengths >= 1"))
     return p
@@ -25,6 +25,7 @@ end
 """Look up independent [length, increment] rows in a codebook."""
 function inverse_digitize(symbols, model)
     ids = Int[]
+    sizehint!(ids,length(symbols))
     for c in symbols
         id = get(model.hashmap, c, 0)
         id > 0 || throw(ArgumentError("unknown symbol $c"))

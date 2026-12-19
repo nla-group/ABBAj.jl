@@ -31,6 +31,7 @@ jobs:
           delete-old-caches: 'false'
       - uses: julia-actions/julia-buildpkg@v1
       - uses: julia-actions/julia-runtest@v1
+      - run: julia --project=. examples/workflows.jl
       - uses: julia-actions/julia-processcoverage@v1
         if: matrix.version == '1' && runner.os == 'Linux'
       - uses: codecov/codecov-action@v5
@@ -45,7 +46,7 @@ jobs:
       - uses: julia-actions/setup-julia@v3
         with:
           version: '1'
-      - run: julia --project=docs -e 'using Pkg; Pkg.develop(path=pwd()); Pkg.instantiate()'
+      - run: julia --project=docs -e 'using Pkg; Pkg.instantiate()'
       - run: julia --project=docs docs/make.jl
         env:
           DOCUMENTER_KEY: ${{ secrets.DOCUMENTER_KEY }}

@@ -14,8 +14,10 @@ end
 
 """Restore a v1 decoder or a v2 joint encoder and decoder."""
 function codebook_from_dict(data::AbstractDict)
-    get(data, "schema_version", nothing) == 2 && return joint_from_dict(data)
-    get(data, "schema_version", nothing) == 1 || throw(ArgumentError("unsupported schema"))
+    version = get(data,"schema_version",nothing)
+    version isa Integer && !(version isa Bool) && version in (1,2) ||
+        throw(ArgumentError("unsupported schema"))
+    version == 2 && return joint_from_dict(data)
     chars = get(data, "alphabets", nothing)
     rows = get(data, "centers", nothing)
     rows isa AbstractVector && chars isa AbstractVector && !isempty(rows) &&

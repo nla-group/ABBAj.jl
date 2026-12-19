@@ -68,7 +68,8 @@ Use true to force the original dense shape, or false to avoid padding/trimming.
 """
 function inverse_transform(batch::EncodedBatch, m::Fitted, starts::AbstractVector=batch.starts;
                            n_jobs=1, restore_shape=:auto)
-    restore_shape in (:auto,true,false) || throw(ArgumentError("invalid restore_shape"))
+    (restore_shape === :auto || restore_shape isa Bool) || throw(ArgumentError("invalid restore_shape"))
+    batch.last_dim == m.options.last_dim || throw(ArgumentError("incompatible layout"))
     rows = decode_rows(batch,m,starts,n_jobs)
     return restore(rows,batch,restore_shape,m.options.trim_method)
 end

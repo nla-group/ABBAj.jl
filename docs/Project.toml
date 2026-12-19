@@ -2,5 +2,8 @@
 ABBAj = "6b41afa3-2ed9-49a7-abc1-b2d458227d0d"
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 
+[sources]
+ABBAj = {path = ".."}
+
 [compat]
 Documenter = "1"

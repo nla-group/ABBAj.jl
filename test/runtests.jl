@@ -1,4 +1,4 @@
-using ABBAj, Test
+using ABBAj, Test, Random
 
 @testset "independent models and original-unit starts" begin
     x = [10., 11., 12., 13.]
@@ -103,3 +103,6 @@ include("joint.jl")
 include("utilities.jl")
 include("reference_tests.jl")
 include("json.jl")
+
+
+include("compression.jl")

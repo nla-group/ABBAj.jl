@@ -10,7 +10,7 @@ For this development version use Julia 1.10 or later and run
 `julia --project=. -e 'using Pkg; Pkg.instantiate(); Pkg.test()'` in the checkout.
 Start Julia with `julia --project=.` for the examples.
 
-```julia
+```@example single
 using ABBAj
 x = 10 .+ load_sample()
 s, book = fit_transform(x, 4, 0.1)
@@ -19,7 +19,31 @@ y = inverse_transform(s, book, first(x))
 # Greedy fABBA aggregation, with no fixed number of clusters
 symbols, model = fit_transform(x; tol=0.01, alpha=0.2, sorting="2-norm")
 decoded = inverse_transform(String(symbols), model, first(x))
+@assert length(decoded) == length(x)
+(length(symbols), length(model.hashmap))
 ```
+
+## Joint encoding
+
+Use one codebook across training and test series. JABBA learns shared
+representatives. QABBA quantizes their lengths and increments. XABBA
+quantizes lengths and absolute endpoints. All three use native Julia
+arrays and threads. Python is only needed to regenerate reference fixtures.
+
+```julia
+using ABBAj
+t = range(0,12; length=120)
+train = [sin.(t), cos.(t)]
+model = fit(JABBA(tol=0.01, alpha=0.1), train; n_jobs=2)
+encoded, starts = transform(model, [sin.(t .+ 0.1)])
+reconstruction = inverse_transform(encoded, model, starts)
+features = symbol_counts(encoded, model; normalize=true)
+```
+
+Use `QABBA(bits_for_len=8, bits_for_inc=16)` or `XABBA()` in the same
+workflow. Dense arrays use the last dimension for time by default.
+Held-out sequences can change duration. See [joint encoding](joint.md)
+and [quantization and data exchange](quantization.md) for details.
 
 ## Choosing parameters
 
@@ -52,21 +76,3 @@ Codebooks now contain original-unit increments, eliminating shared scaling state
 Regenerate old models and save the first sample with each encoding.
 `quantize` returns a copy and rounds cumulative durations half up.
 Julia 1.10 is the new minimum.
-
-## API
-
-```@docs
-ABBAj.fit_transform
-ABBAj.inverse_transform
-ABBAj.standard_data
-ABBAj.load_sample
-ABBAj.compress
-ABBAj.fillna
-ABBAj.digitize
-ABBAj.Model
-ABBAj.codebook_dict
-ABBAj.codebook_from_dict
-ABBAj.inverse_digitize
-ABBAj.quantize
-ABBAj.inverse_compress
-```

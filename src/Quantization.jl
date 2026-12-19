@@ -21,7 +21,7 @@ end
 """Quantize a finite vector using a signed affine grid of 2 to 32 bits."""
 function quantize_values(x::AbstractVector; bits=8)
     b = checkbits(bits)
-    !isempty(x) && all(isfinite, x) || throw(ArgumentError("expected finite values"))
+    !isempty(x) && all(v -> v isa Real && isfinite(Float64(v)), x) || throw(ArgumentError("expected finite values"))
     T = b <= 8 ? Int8 : b <= 16 ? Int16 : Int32
     return pack_values(T, x, b)
 end

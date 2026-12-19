@@ -25,6 +25,28 @@ symbols, model = fit_transform(x; tol=0.01, alpha=0.2, sorting="2-norm")
 decoded = inverse_transform(String(symbols), model, first(x))
 ```
 
+## Joint encoding
+
+Use one codebook across training and test series. JABBA learns shared
+representatives. QABBA quantizes their lengths and increments. XABBA
+quantizes lengths and absolute endpoints. All three use native Julia
+arrays and threads. Python is only needed to regenerate reference fixtures.
+
+```julia
+using ABBAj
+t = range(0,12; length=120)
+train = [sin.(t), cos.(t)]
+model = fit(JABBA(tol=0.01, alpha=0.1), train; n_jobs=2)
+encoded, starts = transform(model, [sin.(t .+ 0.1)])
+reconstruction = inverse_transform(encoded, model, starts)
+features = symbol_counts(encoded, model; normalize=true)
+```
+
+Use `QABBA(bits_for_len=8, bits_for_inc=16)` or `XABBA()` in the same
+workflow. Dense arrays use the last dimension for time by default.
+Held-out sequences can change duration. See [joint encoding](docs/src/joint.md)
+and [quantization and data exchange](docs/src/quantization.md) for details.
+
 ## Choosing parameters
 
 The positional API retains the original standardized, threaded k-means path.
@@ -56,6 +78,21 @@ Codebooks now contain original-unit increments, eliminating shared scaling state
 Regenerate old models and save the first sample with each encoding.
 `quantize` returns a copy and rounds cumulative durations half up.
 Julia 1.10 is the new minimum.
+
+## Validation
+
+```sh
+julia --project=. -t 4 examples/workflows.jl
+julia --project=. -t 4 benchmark/run.jl
+julia --project=docs -e 'using Pkg; Pkg.develop(path=pwd()); Pkg.instantiate()'
+julia --project=docs docs/make.jl
+```
+
+Tests use local fixtures and require no Python installation. For a
+reproducible reference run, see [validation](docs/src/validation.md).
+To load the optional JSON extension install JSON.jl 1.x in the calling
+environment and use `using ABBAj, JSON`. The single-series decoder uses
+fABBA schema v1. Joint encoders use an ABBAj-specific schema v2.
 
 ## References
 

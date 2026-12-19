@@ -93,6 +93,7 @@ Base.IndexStyle(::Type{<:EncodedBatch}) = IndexLinear()
 # contiguous time series in columns and keeps the Python row order.
 function split_input(x::AbstractArray, cfg, jobs)
     isempty(x) && throw(ArgumentError("empty batch"))
+    Base.require_one_based_indexing(x)
     if ndims(x) == 1 && first(x) isa AbstractVector
         all(row -> row isa AbstractVector && length(row) >= 2, x) ||
             throw(ArgumentError("expected a batch of vectors with at least two samples each"))
@@ -175,7 +176,7 @@ function cluster_labels(z,cfg,jobs)
 end
 
 function train(cfg::JointConfig{M}, pieces, samples, jobs) where M
-    p = reduce(vcat,pieces)
+    p = length(pieces)==1 ? only(pieces) : reduce(vcat,pieces)
     z = Digitization.scaled(view(p,:,1:2),cfg.scl)
     n = size(p,1)
     alpha = cfg.alpha
