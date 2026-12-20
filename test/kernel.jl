@@ -103,6 +103,11 @@ function training_tests(backend)
 end
 
 function adaptive_tests(backend)
+    ext = Base.get_extension(ABBAj,:ABBAjKernelExt)
+    @test ext.select_checkpoint([1. 1. 1.; 2. 2. 2.],2)==1
+    @test ext.select_checkpoint([1. 4. 6.; 4. 4. 4.],2)==2
+    @test ext.select_checkpoint(reshape([2.,1.],2,1),1)==2
+    @test ext.select_checkpoint(ones(3,2),2)==1
     cfg = JABBA(init=:kmeans,k=4,max_iter=24)
     stats = Ref{NamedTuple}()
     x = zeros(4,64)
@@ -118,8 +123,23 @@ function adaptive_tests(backend)
     x = [sin(i/4+j) for j in 1:4,i in 1:1101]
     b,m = fit_transform(backend,conf,x;stats,convergence_tol=0.0,exact_lengths=true)
     @test stats[].sampled==max(3,floor(Int,stats[].segments*.25))
-    @test stats[].updates<=5 && stats[].iterations<=12 && sum(length,b)==stats[].segments
+    @test stats[].selected<=stats[].updates<=16 && stats[].iterations<=12 && sum(length,b)==stats[].segments
     @test centers(m)≈centers(fit(backend,conf,x;convergence_tol=nothing))
+    books = [[j==1 ? Float64(i) : sin(i) for i in 1:n,j in 1:2] for n in (32,31)]
+    @test ext.reconstruction_scores(conf,x,books)≈ext.reconstruction_scores(conf,x,books,books)
+    for alg in (JABBA,QABBA), init in (:kmeans,:sampled)
+        config = alg(;init,k=8,r=.25,tol=.001,max_iter=9)
+        train = [sin(i/13+j)+.2cos(i*j/5) for j in 1:3,i in 1:1201]
+        best,model = fit_transform(backend,config,train;stats,exact_lengths=true,convergence_tol=nothing)
+        @test stats[].selected in (2,5,8,16)
+        same,other = fit_transform(backend,config,train;refine=stats[].selected,
+                                   exact_lengths=true,convergence_tol=nothing)
+        @test centers(other)==centers(model)
+        @test best.rows==same.rows && best.durations==same.durations
+        loss(m) = sum(abs2,train.-inverse_transform(first(transform(m,train;exact_lengths=true)),m))
+        reference = fit(backend,config,train;refine=5,convergence_tol=nothing)
+        @test loss(model)<=loss(reference)+1e-9
+    end
     for alg in (JABBA,QABBA,XABBA)
         pca = alg(tol=.0001,sorting="pca",alpha=.15)
         for a in (zeros(4,51),x,repeat(reshape(collect(1.:10.),1,:),3,1))
@@ -145,6 +165,19 @@ function adaptive_tests(backend)
         @test first(transform!(auto,input)).rows==first(transform(m,input)).rows
     end
     @test length(auto.routes)==2
+    @test :cpu in values(auto.routes)
+    flat = zeros(1024,63)
+    mixed = copy(flat)
+    mixed[2,32:end] .= 2.0
+    compact = CodecWorkspace(backend,m;execution=:gpu)
+    for input in (flat,mixed,flat)
+        got = first(transform!(compact,input;exact_lengths=true))
+        expected = first(transform(m,input;exact_lengths=true))
+        @test got.rows==expected.rows && got.durations==expected.durations
+        @test inverse_transform!(similar(input),compact,expected)≈inverse_transform(expected,m)
+        @test reconstruct!(similar(input),compact,input)≈inverse_transform(expected,m)
+        @test size(compact.device.host,2)<size(input,2)
+    end
     long = reshape(repeat(vec(x),9),1,:)
     batch = first(transform(m,long;exact_lengths=true))
     @test inverse_transform!(similar(long),auto,batch)≈inverse_transform(batch,m)

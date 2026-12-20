@@ -2,7 +2,7 @@
     CodecWorkspace(model_or_prepared_encoder)
     CodecWorkspace(backend, model; execution=:auto, search=:auto, scan=:auto, max_device_bytes=typemax(Int))
 
-Use a read-only encoder snapshot and reusable inference buffers. Use one workspace per concurrent caller. With KernelAbstractions, choose `:cpu`, `:gpu`, or `:auto` to time both paths once per eligible workload and cache the winner. For exact durations, `scan=:parallel` computes segment offsets in groups and `scan=:serial` preserves the original summation order.
+Use a read-only encoder snapshot and reusable inference buffers. Use one workspace per concurrent caller. With KernelAbstractions, choose `:cpu`, `:gpu`, or `:auto` to cache a path per workload after timing eligible batches. For exact durations, `scan=:parallel` computes segment offsets in groups and `scan=:serial` preserves the original summation order.
 """
 mutable struct CodecWorkspace{E,B,D}
     encoder::E
@@ -163,10 +163,14 @@ function device_encode! end
 function device_decode! end
 function device_roundtrip! end
 
-function trial(f)
+function trial(f,limit=Inf)
     f() # compile and allocate outside the timed region
-    a,b,c = @elapsed(f()),@elapsed(f()),@elapsed(f())
-    return max(min(a,b),min(max(a,b),c)) # median
+    a = @elapsed f()
+    b = @elapsed f()
+    # Two losses already decide a three-sample median.
+    min(a,b)>=limit && return min(a,b)
+    c = @elapsed f()
+    return max(min(a,b),min(max(a,b),c))
 end
 
 same_output(a::EncodedBatch,b::EncodedBatch) =
@@ -213,14 +217,23 @@ function dispatch!(cpu::C,gpu::G,ws,x,op,jobs,exact,batch=nothing) where {C,G}
             if choice!==:cpu && op!==:decode && !all(isfinite,x)
                 choice = :cpu
             elseif choice===:auto
-                t1,t2 = trial(cpu),trial(gpu)
+                # Very sparse batches have little lookup work to amortize
+                # transfers. Long, nearly straight rows also defeat lookahead.
                 choice = :cpu
-                if t2<0.95t1
-                    reference = deepcopy(cpu())
-                    same_output(reference,gpu()) && (choice = :gpu)
+                if bucket!=0
+                    limit = 0.95trial(cpu)
+                    if trial(gpu,limit)<limit
+                        reference = deepcopy(cpu())
+                        result = gpu()
+                        same_output(reference,result) && (choice = :gpu)
+                    end
                 end
                 length(ws.routes)>=64 && delete!(ws.routes,first(keys(ws.routes)))
                 ws.routes[key] = choice
+                if choice===:gpu
+                    ws.last = choice
+                    return result
+                end
             end
         end
     end

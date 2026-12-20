@@ -155,7 +155,7 @@ function main(data,root,devices)
                 end
             elseif ARGS[3]=="greedy"
                 name=="large" && greedy(io,x)
-            elseif ARGS[3] in ("adaptive","adaptive-base")
+            elseif ARGS[3] in ("adaptive","adaptive-base","native")
                 name in ("waves","large","wide") && adaptive(io,name,train,x,devices)
             elseif ARGS[3]=="clustering"
                 name=="repeated" && continue
@@ -180,6 +180,15 @@ if length(ARGS)==4 && ARGS[4]=="opencl"
                for d in OpenCL.cl.devices(p) if "cl_khr_fp64" in d.extensions]
     isempty(devices) && error("no Float64 device")
     main(ARGS[1],ARGS[2],devices)
+elseif length(ARGS)==4 && ARGS[4]=="cuda"
+    using CUDA, KernelAbstractions
+    CUDA.functional() || error("A functional CUDA device is required")
+    CUDA.allowscalar(false)
+    backend = get_backend(CUDA.zeros(Float64,1))
+    device = "CUDA "*replace(CUDA.name(CUDA.device()),','=>' ')
+    main(ARGS[1],ARGS[2],[(device,()->backend)])
+elseif length(ARGS)>3
+    error("expected opencl or cuda")
 else
     main(ARGS[1],ARGS[2],())
 end

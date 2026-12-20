@@ -120,9 +120,19 @@ foreach ($mode in "greedy","streams") {
 }
 ```
 
-`adaptive` uses the Waves matrix and two layouts of the 320,000-sample signal. Training uses JABBA with tolerance 0.001 and either PCA aggregation at radius 0.1 or 16-center K-means. The `lloyd` and `sampled` routes allow 40 scaled iterations with all or 20% of the segments. The `short` route allows five. Lines beginning with `iterations` give case, device, route, actual scaled iterations and physical updates. File size and error use independent held-out rows. The CPU API retains its own stopping rule. The routing test uses the same CPU-trained codebook for the original and flat matrices. The `first_ms` field includes setup and calibration. A selected CPU route may still leave device buffers resident after calibration.
+`adaptive` uses the Waves matrix and two layouts of the 320,000-sample signal. Training uses JABBA with tolerance 0.001 and either PCA aggregation at radius 0.1 or 16-center K-means. The `lloyd` and `sampled` routes allow 40 scaled iterations with all or 20% of the segments. The `short` route allows five. Lines beginning with `iterations` give case, device, route, actual scaled iterations, physical updates performed and the selected update. File size and error use independent held-out rows. The CPU API retains its own stopping rule. The routing test uses the same CPU-trained codebook for the original and flat matrices. The `first_ms` field includes setup and calibration. A selected CPU route may still leave device buffers resident after calibration.
 
 `greedy` times only polygonal compression on 1,280,000 samples using one, two and four workers with no explicit partition. The cases include the continuous signal, its rounded values and a single straight line. Each result must exactly match the serial widths, increments and squared errors. The `streams` mode includes lookup and entropy coding and verifies the frame bytes and reconstruction.
+
+## Native device comparison
+
+Prepare the [CUDA.jl environment](../docs/src/validation.md) and the same input files as for `adaptive`. Run from the repository root. The final argument can also be `opencl` with the matching environment.
+
+```powershell
+julia --startup-file=no --project=$cudaEnv -t 4 benchmark/inference.jl "$work/data" "$work/native" native cuda
+```
+
+The `native` mode repeats the training comparison and measures forced CPU, forced GPU and automatic execution with identical inputs and a shared model. Each prefix in `phase` names the requested policy. The `route` field reports the selected backend. Timings include transfers. `first_ms` may include compilation and calibration. Report steady-state medians separately. `alloc_bytes` counts Julia allocations and `device_scratch_bytes` counts the active workspace arrays, excluding the resident index and allocator caches. The `codes` lines give case, device, row count, width and maximum symbol count. For a batch with `m` rows and at most `p` symbols per row, packed code traffic including counts is `8*m*(p+1)` bytes in either direction. Add the sample matrix for encoding or decoding and the row starts for decoding. A device round trip transfers only the two sample matrices.
 
 ## Paired timings and stream memory
 

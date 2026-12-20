@@ -5,10 +5,10 @@ function training(io,name,cfg,train,x,device,backend;route=cfg.init)
     train_model() = fit(args...;n_jobs=JOBS)
     train_batch() = fit_transform(args...;n_jobs=JOBS,exact_lengths=true)
     model = train_model()
-    if ARGS[3]=="adaptive" && !isnothing(backend) && cfg.init!==:agg
+    if ARGS[3] in ("adaptive","native") && !isnothing(backend) && cfg.init!==:agg
         stats = Ref{NamedTuple}()
         @assert centers(fit(args...;stats))≈centers(model)
-        println(join(("iterations",name,device,route,stats[].iterations,stats[].updates),','))
+        println(join(("iterations",name,device,route,stats[].iterations,stats[].updates,get(stats[],:selected,stats[].updates)),','))
     end
     batch,other = train_batch()
     @assert centers(model) ≈ centers(other)
@@ -157,11 +157,16 @@ function adaptive(io,name,train,x,devices)
     for (device,activate) in devices
         backend = activate()
         for values in (x,zeros(size(x)))
-            ws = CodecWorkspace(backend,m)
             ref = first(transform(m,values;exact_lengths=true))
             expected = inverse_transform(ref,m)
             meta = (values===x ? name : name*"_flat",size(x)...,sum(length,ref),size(centers(m),1))
-            reusable(io,meta,device,ws,values,ref,expected,JOBS,"auto")
+            if ARGS[3]=="native"
+                println(join(("codes",meta[1],device,size(values)...,maximum(length,ref)),','))
+            end
+            for policy in (ARGS[3]=="native" ? (:cpu,:gpu,:auto) : (:auto,))
+                ws = CodecWorkspace(backend,m;execution=policy)
+                reusable(io,meta,device,ws,values,ref,expected,JOBS,string(policy))
+            end
         end
     end
 end

@@ -85,7 +85,7 @@ Keep the same device and context active while using a prepared encoder. Its snap
 
 ### Checking a backend
 
-From the repository root, run `include("test/kernel.jl")` followed by `check_backend(backend)`. For OpenCL, `interop/check_opencl.jl` tests each available Float64 device. The optional data directory from `benchmark/cases.py` enables timing. The recorded tests used OpenCL.jl 0.10.12 and KernelAbstractions 0.9.48. CUDA.jl exposes its backend through `KernelAbstractions.get_backend(CUDA.zeros(Float64,1))`.
+From the repository root, run `include("test/kernel.jl")` followed by `check_backend(backend)`. For OpenCL, `interop/check_opencl.jl` tests each available Float64 device. The optional data directory from `benchmark/cases.py` enables timing. The recorded tests used OpenCL.jl 0.10.12 and KernelAbstractions 0.9.48. For CUDA.jl, run [the native device checks](validation.md) with `interop/check_cuda.jl`.
 
 ## Clustering and Python interoperation
 

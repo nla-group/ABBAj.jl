@@ -5,6 +5,7 @@ mutable struct Pipeline{I,A,U,V}
     codes::U
     starts::V
     host::Matrix{Int64}
+    counts::Vector{Int64}
     tree::A
     scan::Symbol
     budget::Int
@@ -40,7 +41,7 @@ function pipeline_workspace(host,index,centers,execution,scan,budget)
     backend = index.backend
     c = length(index.arrays)==1 ? first(index.arrays) : upload(backend,centers)
     pipe = Pipeline(index,c,allocate(backend,Float64,(1,1)),allocate(backend,Int64,(1,1)),
-                    allocate(backend,Float64,(1,)),zeros(Int64,0,0),allocate(backend,Float64,(1,1)),scan,budget)
+                    allocate(backend,Float64,(1,)),zeros(Int64,0,0),Int64[],allocate(backend,Float64,(1,1)),scan,budget)
     synchronize(backend)
     return ABBAj.workspace(host,pipe,execution)
 end
@@ -162,15 +163,39 @@ end
     end
 end
 
+@kernel function greedy_rows!(codes,starts,@Const(x),tol,limit)
+    i = @index(Global,Linear)
+    @inbounds begin
+        row = view(x,i,:)
+        starts[i] = row[1]
+        a,count = 1,0
+        while a<length(row)
+            w,inc,err = ABBAj.Compress.next_segment(row,a,length(row),tol,limit)
+            if !isfinite(inc) || !isfinite(err)
+                count = -1
+                break
+            end
+            count += 1
+            codes[i,count] = pack_id(a,w)
+            a += w
+        end
+        codes[i,end] = count
+    end
+end
+
 function greedy!(backend,samples,codes,starts,cfg)
     limit = cfg.max_len == -1 ? size(samples,2) : min(cfg.max_len,size(samples,2))
+    if size(samples,1)>=1024 && size(samples,2)<=256
+        greedy_rows!(backend,128)(codes,starts,samples,cfg.tol,limit;ndrange=size(samples,1))
+        return
+    end
     slots = length(samples)-size(samples,1)
     candidates!(backend,128)(codes,samples,cfg.tol,limit;ndrange=slots)
     compact!(backend,64)(codes,starts,samples,cfg.tol,limit;ndrange=size(samples,1))
 end
 
-function segment!(d,x,cfg)
-    all(isfinite,x) || throw(ArgumentError("device input must be finite"))
+function segment!(d,x,cfg,validated)
+    validated || all(isfinite,x) || throw(ArgumentError("device input must be finite"))
     backend = ensure!(d,size(x))
     copyto!(d.samples,x)
     greedy!(backend,d.samples,d.codes,d.starts,cfg)
@@ -183,16 +208,28 @@ function segment!(d,x,cfg)
     return backend
 end
 
+# Transfer the populated column prefix and the count column separately.
+# A shorter batch of the same shape can reuse a larger staging matrix.
+function staging!(d,rows,peak)
+    if size(d.host,1)!=rows || size(d.host,2)<peak
+        d.host = Matrix{Int64}(undef,rows,peak)
+    end
+    return rows*peak
+end
+
 function ABBAj.device_encode!(d::Pipeline,ws,x,exact)
-    backend = segment!(d,x,ws.encoder.model.options)
+    backend = segment!(d,x,ws.encoder.model.options,ws.policy===:auto)
     synchronize(backend)
-    isempty(d.host) && (d.host = similar(d.host,size(x)))
-    copyto!(d.host,d.codes)
-    synchronize(backend)
-    b = ABBAj.new_batch!(ws,size(x),size(x,1),exact)
+    rows,width = size(x)
+    resize!(d.counts,rows)
+    copyto!(d.counts,1,d.codes,length(x)-rows+1,rows)
+    lo,peak = extrema(d.counts)
+    1 <= lo <= peak < width || throw(ArgumentError("device segmentation failed"))
+    used = staging!(d,rows,peak)
+    copyto!(d.host,1,d.codes,1,used)
+    b = ABBAj.new_batch!(ws,size(x),rows,exact)
     for i in eachindex(b)
-        count = Int(d.host[i,end])
-        1 <= count < size(x,2) || throw(ArgumentError("device segmentation failed"))
+        count = Int(d.counts[i])
         b.starts[i] = x[i,1]
         resize!(b.rows[i],count)
         exact && resize!(ws.widths[i],count)
@@ -218,19 +255,21 @@ function playback!(d,dest,cfg,exact,full=true)
     end
     synchronize(backend)
     copyto!(dest,d.samples)
-    synchronize(backend)
     all(isfinite,view(dest,:,1)) || throw(ArgumentError("device segmentation failed"))
     return dest
 end
 
 function ABBAj.device_decode!(d::Pipeline,dest,ws,b)
     ensure!(d,size(dest))
-    isempty(d.host) && (d.host = similar(d.host,size(dest)))
+    rows,width = size(dest)
+    peak = maximum(length,b)
+    peak < width || throw(ArgumentError("too many symbols for device row"))
+    used = staging!(d,rows,peak)
+    resize!(d.counts,rows)
     exact = !isnothing(b.durations)
     full = true
     for i in eachindex(b)
         count = length(b[i])
-        count < size(dest,2) || throw(ArgumentError("too many symbols for device row"))
         exact && length(b.durations[i]) != count && throw(ArgumentError("invalid durations"))
         total = 0.0
         for j in 1:count
@@ -243,15 +282,16 @@ function ABBAj.device_decode!(d::Pipeline,dest,ws,b)
         end
         total < typemax(Int)-2 || throw(ArgumentError("duration overflow"))
         full &= total == size(dest,2)-1
-        d.host[i,end] = count
+        d.counts[i] = count
     end
-    copyto!(d.codes,d.host)
+    used>0 && copyto!(d.codes,1,d.host,1,used)
+    copyto!(d.codes,length(dest)-rows+1,d.counts,1,rows)
     copyto!(d.starts,b.starts)
     return playback!(d,dest,ws.encoder.model.options,exact,full)
 end
 
 function ABBAj.device_roundtrip!(d::Pipeline,dest,ws,x,exact)
     cfg = ws.encoder.model.options
-    segment!(d,x,cfg)
+    segment!(d,x,cfg,ws.policy===:auto)
     return playback!(d,dest,cfg,exact)
 end

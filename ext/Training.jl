@@ -1,9 +1,4 @@
 # The training pass uses the same greedy segmentation as device inference.
-@kernel function row_counts!(counts,@Const(codes))
-    i = @index(Global,Linear)
-    @inbounds counts[i] = codes[i,end]
-end
-
 @kernel function gather_features!(p,@Const(x),@Const(codes),@Const(offsets),endpoint)
     q = @index(Global,Linear)
     @inbounds begin
@@ -29,14 +24,14 @@ function training_features(backend,cfg,x)
     starts = allocate(backend,Float64,(rows,))
     offsets = allocate(backend,Int,(rows,))
     greedy!(backend,samples,codes,starts,cfg)
-    row_counts!(backend,128)(offsets,codes;ndrange=rows)
+    counts = Vector{Int}(undef,rows)
     synchronize(backend)
-    counts = Array(offsets)
+    copyto!(counts,1,codes,length(x)-rows+1,rows)
     all(>(0),counts) || throw(ArgumentError("device segmentation overflow"))
     copyto!(offsets,cumsum(counts).-counts)
     p = allocate(backend,Float64,(sum(counts),2))
     gather_features!(backend,128)(p,samples,codes,offsets,cfg isa ABBAj.JointConfig{:endpoint};
-                                  ndrange=length(x)-rows)
+                                  ndrange=maximum(counts)*rows)
     synchronize(backend)
     return p,counts
 end
@@ -87,23 +82,26 @@ end
     end
 end
 
-@kernel function assign_clusters!(labels,@Const(p),@Const(centers),@Const(scale))
-    i = @index(Global,Linear)
-    @inbounds begin
-        best,id = Inf,1
-        for j in axes(centers,1)
-            d = abs2((p[i,1]-centers[j,1])*scale[1])+abs2((p[i,2]-centers[j,2])*scale[2])
-            if d < best
-                best,id = d,j
-            end
+@inline function closest(p,i,centers,scale,offset)
+    best,id = Inf,1
+    @inbounds for j in axes(centers,1)
+        d = abs2((p[i,1]-centers[j,offset+1])*scale[1])+
+            abs2((p[i,2]-centers[j,offset+2])*scale[2])
+        if d < best
+            best,id = d,j
         end
-        labels[i] = id
     end
+    return id
+end
+
+@kernel function assign_clusters!(labels,@Const(p),@Const(centers),@Const(scale),offset)
+    i = @index(Global,Linear)
+    @inbounds labels[i] = closest(p,i,centers,scale,offset)
 end
 
 # Each lane owns its sums. The merge order is independent of scheduling and
 # does not require double precision atomics.
-@kernel function cluster_sums!(sums,@Const(p),@Const(labels))
+@kernel function cluster_sums!(sums,@Const(p),labels,@Const(centers),@Const(scale),::Val{F}) where F
     i = @index(Global,Linear)
     @inbounds begin
         for j in axes(sums,3)
@@ -112,6 +110,9 @@ end
             sums[i,3,j] = 0.0
         end
         for t in i:size(sums,1):size(p,1)
+            if F
+                labels[t] = closest(p,t,centers,scale,0)
+            end
             j = labels[t]
             sums[i,1,j] += p[t,1]
             sums[i,2,j] += p[t,2]
@@ -120,7 +121,7 @@ end
     end
 end
 
-@kernel function update_centers!(centers,@Const(sums),shift,@Const(metric),check)
+@kernel function update_centers!(centers,@Const(sums),shift,@Const(metric),check,offset)
     j = @index(Global,Linear)
     @inbounds begin
         a,b,n = 0.0,0.0,0.0
@@ -133,11 +134,22 @@ end
             shift[j] = n==0 ? 0.0 : abs2((a/n-centers[j,1])*metric[1])+
                                      abs2((b/n-centers[j,2])*metric[2])
         end
+        # Keep the assignment centers as well as the updated coordinates.
+        # This lets fit_transform replay a winning pass without storing n labels per pass.
+        if offset>0
+            centers[j,offset+4] = centers[j,1]
+            centers[j,offset+5] = centers[j,2]
+        end
         if n>0
             centers[j,1] = a/n
             centers[j,2] = b/n
         end
         centers[j,3] = n
+        if offset>0
+            centers[j,offset+1] = centers[j,1]
+            centers[j,offset+2] = centers[j,2]
+            centers[j,offset+3] = n
+        end
     end
 end
 
@@ -280,7 +292,64 @@ function finish_model(cfg,coords,labels,alpha)
     return isnothing(labels) ? nothing : chars[labels],Fitted(cfg,params,alpha)
 end
 
-function lloyd(backend,cfg,p,want_batch,seeding,refine,tolerance,stats)
+# Score increment codebooks against the original samples with exact durations.
+# Segment each validation row once. The host already owns the training signal.
+function reconstruction_scores(cfg,x,books)
+    # Use one concrete lookup type for the whole pass, even when a candidate
+    # loses an empty cluster and crosses the indexing threshold.
+    indices = size(first(books),1)>=32 ? ABBAj.CenterIndex.(books) : books
+    return reconstruction_scores(cfg,x,books,indices)
+end
+
+function reconstruction_scores(cfg,x,books,indices)
+    n,width = size(x)
+    width = min(width,16384)
+    rows = min(n,16384÷width)
+    limit = cfg.max_len == -1 ? width : min(width,cfg.max_len)
+    levels = zeros(length(books))
+    scores = zeros(length(books),rows)
+    for j in 1:rows
+        row = view(x,1+fld((2j-1)*n,2rows),1:width)
+        fill!(levels,row[1])
+        a = 1
+        while a<width
+            w,inc,_ = ABBAj.Compress.next_segment(row,a,width,cfg.tol,limit)
+            for t in eachindex(books)
+                id = ABBAj.nearest_id(Float64(w),inc,indices[t])
+                delta = books[t][id,2]
+                v = levels[t]
+                step = delta/w
+                loss = 0.0
+                @inbounds for l in 1:w-1
+                    loss += abs2(v+step*l-row[a+l])
+                end
+                levels[t] = v+delta
+                scores[t,j] += loss+abs2(levels[t]-row[a+w])
+            end
+            a += w
+        end
+    end
+    return scores
+end
+
+# Prefer the five-update reference when the reduction in squared error is
+# smaller than one standard error of the paired per-row differences.
+function select_checkpoint(scores,reference)
+    rows = size(scores,2)
+    best = argmin(vec(sum(scores;dims=2)))
+    (rows==1 || best==reference) && return best
+    gain = 0.0
+    scatter = 0.0
+    for j in 1:rows
+        diff = scores[reference,j]-scores[best,j]
+        delta = diff-gain
+        gain += delta/j
+        scatter += delta*(diff-gain)
+    end
+    return gain^2*rows*(rows-1)>=scatter ? best : reference
+end
+
+function lloyd(backend,cfg,p,want_batch,seeding,refine,tolerance,stats,validation)
     n = size(p,1)
     k = min(cfg.k,n)
     m = cfg.init===:sampled ? max(k,floor(Int,n*cfg.r)) : n
@@ -288,41 +357,78 @@ function lloyd(backend,cfg,p,want_batch,seeding,refine,tolerance,stats)
     sample = subsample(backend,p,m,rng)
     scale = training_scale(backend,p,cfg.scl)
     lanes = min(n,clamp(cld(n,128),128,1024),max(1,262144÷k))
-    centers = allocate(backend,Float64,(k,3))
+    checkpoints = isnothing(validation) ? () : refine==8 ? (2,5) : (2,5,8)
+    centers = allocate(backend,Float64,(k,3+5length(checkpoints)))
     sums = allocate(backend,Float64,(lanes,3,k))
     labels = allocate(backend,k<=typemax(Int32) ? Int32 : Int,(n,))
     shift = allocate(backend,Float64,(k,))
     host = Vector{Float64}(undef,k)
     initialize!(backend,centers,sample,scale,cfg,seeding,rng)
-    function step(points,metric,check)
-        assign_clusters!(backend,128)(labels,points,centers,metric;ndrange=size(points,1))
-        cluster_sums!(backend,128)(sums,points,labels;ndrange=lanes)
-        update_centers!(backend,64)(centers,sums,shift,metric,check;ndrange=k)
+    function step(points,metric,check,offset)
+        fuse = size(points,1)<=8lanes
+        if !fuse
+            assign_clusters!(backend,128)(labels,points,centers,metric,0;ndrange=size(points,1))
+        end
+        cluster_sums!(backend,128)(sums,points,labels,centers,metric,Val(fuse);ndrange=lanes)
+        update_centers!(backend,64)(centers,sums,shift,metric,check,offset;ndrange=k)
     end
     # Amortize synchronization over four Lloyd updates. The scaled and
     # physical stages use separate stopping tests in their own coordinates.
-    function iterate_centers(points,metric,limit)
+    function iterate_centers(points,metric,limit,save)
         for i in 1:limit
             check = !isnothing(tolerance) && i%4==0 && i<limit
-            step(points,metric,check)
+            slot = save && i<limit ? findfirst(==(i),checkpoints) : nothing
+            step(points,metric,check,isnothing(slot) ? 0 : 3+5*(slot-1))
             if check
                 synchronize(backend)
                 copyto!(host,shift)
-                synchronize(backend)
                 maximum(host)<=tolerance^2 && return i
             end
         end
         return limit
     end
-    iterations = iterate_centers(sample,scale,cfg.max_iter)
-    m<n && step(p,scale,false)
-    updates = refine==0 ? 0 : iterate_centers(p,upload(backend,[1.0,1.0]),refine)
-    if !isnothing(stats)
-        stats[] = (;iterations,updates,sampled=m,segments=n)
-    end
+    iterations = iterate_centers(sample,scale,cfg.max_iter,false)
+    m<n && step(p,scale,false,0)
+    physical = refine==0 ? scale : upload(backend,[1.0,1.0])
+    updates = iterate_centers(p,physical,refine,true)
     synchronize(backend)
-    result = Array(centers)
-    all(isfinite,result) && all(isfinite,Array(scale)) || throw(ArgumentError("training overflow"))
+    # Only initialized checkpoints cross the device boundary.
+    columns = 3+5count(<(updates),checkpoints)
+    saved = Matrix{Float64}(undef,k,columns)
+    copyto!(saved,1,centers,1,length(saved))
+    all(isfinite,Array(scale)) || throw(ArgumentError("training overflow"))
+    selected = updates
+    offset = 0
+    if !isnothing(validation)
+        steps = [i for i in checkpoints if i<updates]
+        push!(steps,updates)
+        books = Vector{Matrix{Float64}}(undef,length(steps))
+        for t in eachindex(steps)
+            col = t==length(steps) ? 0 : 3+5*(t-1)
+            c = saved[saved[:,col+3].>0,col+1:col+2]
+            if cfg isa ABBAj.JointConfig{:joint}
+                books[t] = c
+            else
+                _,model = finish_model(cfg,c,nothing,nothing)
+                books[t] = ABBAj.unpack(model.parameters).centers
+            end
+        end
+        scores = reconstruction_scores(cfg,validation,books)
+        best = select_checkpoint(scores,findfirst(==(min(5,updates)),steps))
+        selected = steps[best]
+        if selected!=updates
+            offset = 3+5*(best-1)
+            if want_batch
+                assign_clusters!(backend,128)(labels,p,centers,physical,offset+3;ndrange=n)
+                synchronize(backend)
+            end
+        end
+    end
+    if !isnothing(stats)
+        stats[] = (;iterations,updates,selected,sampled=m,segments=n)
+    end
+    result = view(saved,:,offset+1:offset+3)
+    all(isfinite,result) || throw(ArgumentError("training overflow"))
     used = result[:,3].>0
     ids = want_batch ? Array(labels) : nothing
     if want_batch
@@ -352,8 +458,16 @@ end
 function device_fit(backend,cfg,x,want_batch,n_jobs,exact,seeding,refine,convergence_tol,stats)
     ABBAj.workers(n_jobs)
     seeding in (:kmeanspp,:random) || throw(ArgumentError("unknown seeding method"))
+    validation = nothing
     if refine===:auto
-        refine = size(x,2)>=1024 || cfg isa ABBAj.JointConfig{:endpoint} ? 5 : 2
+        if cfg isa ABBAj.JointConfig{:endpoint}
+            refine = 5
+        elseif size(x,2)>=1024
+            validation = x
+            refine = cfg.init===:sampled ? 16 : 8
+        else
+            refine = 2
+        end
     end
     tolerance = isnothing(convergence_tol) ? nothing :
         ABBAj.Compress.nonnegative(convergence_tol,"convergence_tol")
@@ -362,7 +476,7 @@ function device_fit(backend,cfg,x,want_batch,n_jobs,exact,seeding,refine,converg
     refine isa Int && refine>=0 || throw(ArgumentError("refine must be a nonnegative Int"))
     p,counts = training_features(backend,cfg,x)
     symbols,m = if cfg.init!==:agg
-        lloyd(backend,cfg,p,want_batch,seeding,refine,tolerance,stats)
+        lloyd(backend,cfg,p,want_batch,seeding,refine,tolerance,stats,validation)
     else
         device_aggregate(backend,cfg,p,length(x),want_batch)
     end

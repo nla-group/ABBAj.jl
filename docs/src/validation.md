@@ -8,6 +8,17 @@ julia --project=. -t 4 examples/workflows.jl
 julia --project=. -t 4 benchmark/run.jl
 ```
 
+## CUDA.jl and OpenCL
+
+Use a separate environment for hardware tests. From the repository root on an NVIDIA host with a compatible driver, run the following commands. The first command adds the local checkout and optional packages to the specified environment.
+
+```sh
+julia --project=/path/to/cuda-env -e 'using Pkg; Pkg.develop(path=pwd()); Pkg.add(["CUDA","KernelAbstractions"])'
+julia --project=/path/to/cuda-env -t 4 interop/check_cuda.jl
+```
+
+The CUDA test requires a functional Float64 GPU, disables scalar indexing and runs the same numerical checks as the CPU backend. It synchronizes before returning. The OpenCL equivalent is `interop/check_opencl.jl` with OpenCL.jl in place of CUDA.jl. Both check training, indexed search, compact code transfers, prefix scans and workspace dispatch. The CUDA job in CI runs only on manual request on a self-hosted runner labeled `cuda`.
+
 ## Reference data
 
 The fixtures use [Python fABBA 1.5.5 at 33332e8](https://github.com/nla-group/fABBA/tree/33332e80ae2203cea939b8654b1c335d75466c33). They cover training and held-out sinusoids at two aggregation radii for all three joint variants. To regenerate, use the Python backend without compiled extensions, NumPy 2.5.5 and Python 3.12. From the repository root, run `python test/reference/generate.py` in that environment. Regeneration overwrites the reference arrays.

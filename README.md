@@ -61,7 +61,7 @@ julia --project=. -t 4 examples/workflows.jl
 julia --project=. -t 4 benchmark/run.jl
 ```
 
-Tests use local fixtures. The [validation guide](docs/src/validation.md) describes the reference data and numerical checks. The [benchmark scripts](benchmark/README.md) reproduce the [performance and reconstruction measurements](benchmark/RESULTS.zh.md).
+Tests use local fixtures. The [validation guide](docs/src/validation.md) covers numerical checks and optional hardware tests for CUDA.jl and OpenCL.jl. The [benchmark scripts](benchmark/README.md) reproduce the [performance and reconstruction measurements](benchmark/RESULTS.zh.md).
 
 ## References
 
