@@ -72,6 +72,21 @@ julia --startup-file=no --project=$new -t 4 "benchmark/$case.jl" "$work/data" "$
 
 Each run writes `metrics.csv`. The combined tables add the revision column. The median, minimum and maximum cover 15 samples after warm-up. GPU timings include transfers and synchronization. The `first_ms` field can include compilation and calibration. The `route` column identifies the selected backend or archive format. Persistent model arrays and device scratch buffers are reported separately from Julia allocations. Archive timings use encoded batches and in-memory buffers. Stream timings include encoding or reconstruction. File sizes come from complete files on disk.
 
+## Training, prefix scans and continuous streams
+
+Use `after` for both checkouts when comparing implementations that already have workspaces, ABJ3 and ABS1. The `kernels` mode uses the current checkout. Omit `opencl` for the CPU subset.
+
+```powershell
+julia --startup-file=no --project=$new -t 4 benchmark/inference.jl "$work/data" "$work/kernels" kernels opencl
+foreach ($n in 8,128,1024) {
+    julia --startup-file=no --project=. -t 4 benchmark/streamscale.jl $n continuous
+}
+```
+
+The `fit` and `fit_transform` rows use JABBA with 16 centers and five iterations. The `endpoints` case repeats the 2,500 training rows eight times and uses XABBA with 64 centers and ten iterations. Rows and width describe training. Symbols, archive bytes, compression ratio and RMSE describe the held-out set encoded with exact durations and `entropy=:auto`. Initialization differs by backend. Host allocations exclude device memory. The `decode` rows use the same CPU-trained model and include ID mapping, transfers and synchronization. The scratch column counts resident samples, codes, starts and scan buffers.
+
+The vector case concatenates 16 held-out rows of 20,000 samples. Route suffixes give the requested block size. Maximum differences use unpartitioned reconstruction as the reference. The continuous memory test streams repeated 16,384-sample vectors through XABBA with `max_len=4096`, checks the sample count and calculates error without retaining the decoded series. Output columns are input blocks, samples, file bytes, write and read seconds, write and read allocated bytes, peak process bytes, Float64 compression ratio and RMSE.
+
 ## Paired timings and stream memory
 
 Each paired script checks output equality and alternates execution order over 20 pairs per case in one process. Choose the script matching the baseline. The stream benchmark runs each block count in a fresh process, writes a temporary file, verifies every decoded block and discards it. `Sys.maxrss()` includes compilation, warm-up and the Julia runtime.

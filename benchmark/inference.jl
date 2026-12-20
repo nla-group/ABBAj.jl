@@ -79,10 +79,14 @@ function reusable(io,meta,device,ws,x,b,ref,jobs,prefix)
     emit(encode,io,meta,device,prefix*"_encode";route=execution_path(ws),first_ms=1000elapsed,storage)
     for (op,f) in (("decode",decode),("roundtrip",cycle))
         elapsed = @elapsed f()
+        scratch = storage
+        if scratch>0 && hasproperty(ws.device,:tree)
+            scratch += sizeof(ws.device.tree)
+        end
         diff = maximum(abs.(ref.-y))
         @assert isapprox(ref,y;rtol=1e-11,atol=1e-10)
         emit(f,io,meta,device,prefix*"_"*op;route=execution_path(ws),rmse=sqrt(mean(abs2,x.-y)),
-             maxdiff=diff,first_ms=1000elapsed,storage)
+             maxdiff=diff,first_ms=1000elapsed,storage=scratch)
     end
 end
 
@@ -126,6 +130,8 @@ function compare(io,name,cfg,train,x,devices,root)
     println(name," done")
 end
 
+include("kernels.jl")
+
 function main(data,root,devices)
     mkpath(root)
     println(VERSION," threads ",JOBS)
@@ -142,7 +148,11 @@ function main(data,root,devices)
                 train = train[1:32,:]
                 fill!(x,0.0)
             end
-            compare(io,name,cfg,train,x,devices,root)
+            if ARGS[3]=="kernels"
+                name=="repeated" || kernels(io,name,train,x,devices)
+            else
+                compare(io,name,cfg,train,x,devices,root)
+            end
         end
     end
 end

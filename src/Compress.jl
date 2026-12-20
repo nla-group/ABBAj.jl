@@ -81,7 +81,7 @@ end
 end
 
 # Shared CPU/device primitive. Callers check non-finite results outside the kernel.
-@inline function next_segment(x,a,last,t,limit)
+@inline function segment_candidate(x,a,last,t,limit)
     @inbounds begin
         # One interval is always exact. Accept it before trying longer segments.
         width = 1
@@ -106,6 +106,7 @@ end
             avg += (added/total) * delta
             weight = total
         end
+        accepted = width
         inc = x[a+width] - x[a]
         besterr = residual(x,a,width,inc/width)
         # Large offsets can make the slope and original-unit calculations
@@ -115,8 +116,13 @@ end
             inc = x[a+width] - x[a]
             besterr = residual(x,a,width,inc/width)
         end
-        return width,inc,besterr
+        return width,inc,besterr,accepted
     end
+end
+
+@inline function next_segment(x,a,last,t,limit)
+    width,inc,err,_ = segment_candidate(x,a,last,t,limit)
+    return width,inc,err
 end
 
 function foreach_segment(emit, x, t, limit)

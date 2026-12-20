@@ -1,0 +1,87 @@
+# Measure end-to-end fitting, then evaluate each learned model on held-out
+# rows. Device and CPU K-means choose different seeds and can differ in error.
+function training(io,name,cfg,train,x,device,backend)
+    args = isnothing(backend) ? (cfg,train) : (backend,cfg,train)
+    train_model() = fit(args...;n_jobs=JOBS)
+    train_batch() = fit_transform(args...;n_jobs=JOBS,exact_lengths=true)
+    model = train_model()
+    batch,other = train_batch()
+    @assert centers(model) ≈ centers(other)
+    @assert size(inverse_transform(batch,other)) == size(train)
+    b = first(transform(model,x;exact_lengths=true))
+    y = inverse_transform(b,model)
+    buf = IOBuffer()
+    bytes = save_archive(buf,b,model;entropy=:auto)
+    @assert position(buf)==bytes
+    meta = (name,size(train)...,sum(length,b),size(centers(model),1))
+    for (op,f) in (("fit",train_model),("fit_transform",train_batch))
+        emit(f,io,meta,device,op;route="kmeans",bytes,ratio=sizeof(x)/bytes,rmse=sqrt(mean(abs2,x.-y)))
+    end
+end
+
+function scans(io,name,x,m,device,backend)
+    b = first(transform(m,x;exact_lengths=true))
+    ref = inverse_transform(b,m)
+    meta = (name,size(x)...,sum(length,b),size(centers(m),1))
+    y = similar(x)
+    for scan in (:serial,:parallel)
+        ws = CodecWorkspace(backend,m;execution=:gpu,scan)
+        decode() = inverse_transform!(y,ws,b)
+        @assert isapprox(decode(),ref;rtol=1e-10,atol=1e-9)
+        d = ws.device
+        storage = sizeof(d.samples)+sizeof(d.codes)+sizeof(d.starts)+sizeof(d.tree)
+        emit(decode,io,meta,device,"decode";route=scan,storage,
+             rmse=sqrt(mean(abs2,x.-y)),maxdiff=maximum(abs.(y.-ref)))
+    end
+end
+
+function continuous_streams(io,m,x)
+    series = vec(permutedims(x))
+    ref = inverse_transform(first(transform(m,series;exact_lengths=true)),m)
+    ws = CodecWorkspace(m)
+    for step in (4096,65536,length(series)), continuous in (false,true)
+        function encode()
+            buf = IOBuffer()
+            compress_stream(buf,ws,series;block_size=step,continuous)
+            return take!(buf)
+        end
+        data = encode()
+        pieces = Vector{Float64}[]
+        decompress_stream(y->push!(pieces,y),IOBuffer(data))
+        y = reduce(vcat,pieces)
+        @assert length(y)==length(series)
+        if continuous || step==length(series)
+            @assert y==ref
+        end
+        meta = ("vector",1,length(series),"",size(centers(m),1))
+        route = string(continuous ? "ABS2_" : "ABS1_",step)
+        decode() = decompress_stream(identity,IOBuffer(data))
+        for (op,f) in (("stream_write",encode),("stream_read",decode))
+            emit(f,io,meta,"CPU",op;route,bytes=length(data),ratio=sizeof(series)/length(data),
+                 rmse=sqrt(mean(abs2,series.-y)),maxdiff=maximum(abs.(y.-ref)))
+        end
+    end
+end
+
+function kernels(io,name,train,x,devices)
+    cfg = JABBA(tol=.001,init=:kmeans,k=16,max_iter=5,random_state=2022)
+    training(io,name,cfg,train,x,"CPU",nothing)
+    m = fit(JABBA(tol=.001,alpha=.1,partition=1),train)
+    name=="large" && continuous_streams(io,m,x)
+    if name=="wide"
+        # Longer batches amortize kernel launches. Endpoints avoid cumulative
+        # increment drift in the held-out reconstruction.
+        bigtrain = repeat(train,8,1)
+        bigcfg = XABBA(tol=.001,init=:kmeans,k=64,max_iter=10)
+        training(io,"endpoints",bigcfg,bigtrain,x,"CPU",nothing)
+    end
+    for (device,activate) in devices
+        backend = activate()
+        training(io,name,cfg,train,x,device,backend)
+        name=="wide" && training(io,"endpoints",bigcfg,bigtrain,x,device,backend)
+        scans(io,name,x,m,device,backend)
+        if name=="large"
+            scans(io,"vector",reshape(vec(permutedims(x)),1,:),m,device,backend)
+        end
+    end
+end

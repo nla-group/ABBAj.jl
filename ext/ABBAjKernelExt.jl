@@ -139,4 +139,5 @@ function ABBAj.transform(enc::PreparedEncoder{F,I},x::AbstractArray;
     return batch,starts
 end
 include("Pipeline.jl")
+include("Training.jl")
 end

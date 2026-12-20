@@ -72,19 +72,111 @@ function huffman(data,minimum_saving)
     return take!(io)
 end
 
-# Decode the first eight bits in one lookup. Longer paths continue in the
-# tree. The last partial byte may be zero-extended for lookup only.
-function prefix_table(children,root)
-    table = Vector{Tuple{UInt16,UInt16}}(undef,256)
-    for byte in 0:255
+# Each entry consumes up to three symbols. An internal node in the first
+# slot resumes a long code in the tree. Slots two and three hold leaves only.
+function prefix_table(children,root,bits)
+    table = Vector{NTuple{4,UInt16}}(undef,1<<bits)
+    for prefix in 0:length(table)-1
         node,used = root,0
-        while node > 256 && used < 8
-            node = children[node][1+((byte>>used)&1)]
+        while node > 256 && used < bits
+            node = children[node][1+((prefix>>used)&1)]
             used += 1
         end
-        table[byte+1] = (node,used)
+        second,third = 0,0
+        if used < bits
+            next = root
+            for k in used:bits-1
+                next = children[next][1+((prefix>>k)&1)]
+                if next <= 256
+                    used = k+1
+                    if second != 0
+                        third = next
+                        break
+                    end
+                    second,next = next,root
+                end
+            end
+        end
+        table[prefix+1] = (node,second,third,used)
     end
     return table
+end
+
+function decode_bytes!(data,io,freq,children,root,bits,::Val{runs}) where runs
+    table = prefix_table(children,root,bits)
+    mask = UInt64(length(table)-1)
+    common = argmax(freq)
+    repeated = children[root][1]==common ? 0x00 : 0xff
+    buf,left,j = UInt64(0),0,1
+    remaining = bytesavailable(io)
+    while j <= length(data)
+        if left < bits
+            if remaining >= 4
+                buf |= UInt64(ltoh(read(io,UInt32))) << left
+                remaining -= 4
+                left += 32
+            else
+                for _ in 1:remaining
+                    buf |= UInt64(read(io,UInt8)) << left
+                    left += 8
+                end
+                remaining = 0
+            end
+        end
+        # A strict majority gets a one-bit code. Expand eight repetitions
+        # together and infer that byte's frequency from the output length.
+        if runs && left>=8 && (buf & 0xff)==repeated && j+7<=length(data)
+            @inbounds for k in j:j+7
+                data[k] = UInt8(common-1)
+            end
+            buf >>= 8
+            left -= 8
+            j += 8
+            continue
+        end
+        a,b,c,used = @inbounds table[1+Int(buf & mask)]
+        if left >= used && j+2 <= length(data)
+            buf >>= used
+            left -= Int(used)
+            if a <= 256
+                @inbounds data[j] = (a-1) % UInt8
+                j += 1
+                if b != 0
+                    @inbounds data[j] = (b-1) % UInt8
+                    j += 1
+                    if c != 0
+                        @inbounds data[j] = (c-1) % UInt8
+                        j += 1
+                    end
+                end
+                continue
+            end
+            node = Int(a)
+        else
+            # No speculative output or zero extension at the end of a frame.
+            node = root
+        end
+        while node > 256
+            if left==0
+                require_archive(remaining>0)
+                buf,left = UInt64(read(io,UInt8)),8
+                remaining -= 1
+            end
+            node = children[node][1+Int(buf & 1)]
+            buf >>= 1
+            left -= 1
+        end
+        data[j] = UInt8(node-1)
+        j += 1
+    end
+    require_archive(remaining==0 && left<8 && iszero(buf))
+    runs && (freq[common] = 0)
+    for byte in data
+        runs && Int(byte)+1==common && continue
+        @inbounds freq[Int(byte)+1] -= 1
+    end
+    require_archive(all(iszero,freq))
+    return data
 end
 
 function unhuffman(io,limit)
@@ -99,35 +191,15 @@ function unhuffman(io,limit)
         freq[i] = f
         prev,total = i,total+f
     end
-    children,root = huffman_tree(freq)
-    require_archive(n==1 || cld(total,8) <= bytesavailable(io))
-    data = Vector{UInt8}(undef,total)
-    table = prefix_table(children,root)
-    buf,left = UInt16(0),0
-    for j in eachindex(data)
-        if left < 8 && !eof(io)
-            buf |= UInt16(read(io,UInt8)) << left
-            left += 8
-        end
-        code,used = table[1+Int(buf & 0xff)]
-        require_archive(used <= left)
-        buf >>= used
-        left -= Int(used)
-        node = Int(code)
-        while node > 256
-            if left==0
-                buf,left = UInt16(read(io,UInt8)),8
-            end
-            node = children[node][1+Int(buf & 1)]
-            buf >>= 1
-            left -= 1
-        end
-        require_archive(freq[node] > 0)
-        freq[node] -= 1
-        data[j] = UInt8(node-1)
+    if n==1
+        require_archive(eof(io))
+        return fill(UInt8(prev-1),total)
     end
-    require_archive(eof(io) && left<8 && iszero(buf))
-    return data
+    require_archive(cld(total,8) <= bytesavailable(io))
+    children,root = huffman_tree(freq)
+    data = Vector{UInt8}(undef,total)
+    runs = maximum(freq) > total÷2
+    return decode_bytes!(data,io,freq,children,root,total>=16384 ? 10 : 8,Val(runs))
 end
 
 function entropy_payload(data,mode,overhead)

@@ -1,6 +1,51 @@
 # Standalone extension check. On GPU hosts also call check_backend(CUDABackend()).
 using ABBAj, KernelAbstractions, Test
 
+function training_tests(backend)
+    x = [sin(i/5+j)+.02cos(i*j) for j in 1:8,i in 1:171]
+    for alg in (JABBA,QABBA,XABBA)
+        for init in (:agg,:kmeans)
+            cfg = alg(;init,tol=.001,alpha=.1,k=6,max_iter=4)
+            b,m = fit_transform(backend,cfg,x;exact_lengths=true)
+            @test centers(fit(backend,cfg,x)) ≈ centers(m)
+            @test size(inverse_transform(b,m)) == size(x)
+            p,counts,_,_,_ = ABBAj.prepare(cfg,x,1)
+            @test reduce(vcat,b.durations)==p[:,1] && length.(b)==counts
+            if init==:agg
+                ref,book = fit_transform(cfg,x)
+                @test b.rows == ref.rows && centers(m)==centers(book)
+            else
+                @test 1 <= size(centers(m),1) <= cfg.k
+                if alg===JABBA
+                    labels = [m.parameters.hashmap[c] for c in Iterators.flatten(b.rows)]
+                    @test centers(m) ≈ ABBAj.Digitization.encode(p,labels,0)[2].centers
+                    # Independently replay seeded Lloyd updates on the CPU.
+                    ext = Base.get_extension(ABBAj,:ABBAjKernelExt)
+                    z = ABBAj.Digitization.scaled(p,cfg.scl)
+                    c = z[ext.seed_indices(cfg,size(p,1),cfg.k),:]
+                    ids = Int[]
+                    for _ in 1:cfg.max_iter
+                        ids = ABBAj.nearest(z,c)
+                        for j in axes(c,1)
+                            mask = ids.==j
+                            any(mask) && (c[j,:] .= vec(sum(z[mask,:];dims=1))./count(mask))
+                        end
+                    end
+                    @test ABBAj.Digitization.encode(p,ids,0)[1] == reduce(vcat,b.rows)
+                end
+            end
+        end
+    end
+    cfg = JABBA(init=:kmeans,k=8,max_iter=2)
+    @test size(centers(fit(backend,cfg,zeros(4,22)))) == (1,2)
+    @test_throws ArgumentError fit(backend,cfg,fill(Inf,2,10))
+    @test_throws ArgumentError fit(backend,cfg,zeros(2,1))
+    tiny = [0. 1.; 2. 3.]
+    @test centers(fit(backend,cfg,tiny)) == [1. 1.]
+    @test isnothing(first(fit_transform(backend,cfg,tiny)).durations)
+    sampled = fastABBA(k=3,max_iter=3)
+    @test centers(fit(backend,sampled,x)) ≈ centers(fit(sampled,x))
+end
 
 function pipeline_tests(backend)
     x = [sin(i/3+j)+.01cos(i*j) for j in 1:7,i in 1:257]
@@ -18,6 +63,21 @@ function pipeline_tests(backend)
             @test execution_path(ws)==:gpu
         end
     end
+    for alg in (JABBA,QABBA,XABBA)
+        m = fit(alg(tol=.01,alpha=.1,max_len=1),x)
+        ws = CodecWorkspace(backend,m;execution=:gpu,scan=:parallel)
+        for n in (2,33,34,1026,32775)
+            a = [sin(i/7+j) for j in 1:3,i in 1:n]
+            b = first(transform(m,a;exact_lengths=true))
+            ref = inverse_transform(b,m)
+            @test inverse_transform!(similar(a),ws,b) ≈ ref
+            @test reconstruct!(similar(a),ws,a) ≈ ref
+            tree = ws.device.tree
+            @test inverse_transform!(similar(a),ws,b) ≈ ref
+            @test ws.device.tree === tree
+        end
+    end
+    @test_throws ArgumentError CodecWorkspace(backend,fit(JABBA(),x);scan=:bad)
     m = fit(JABBA(tol=.1),x)
     auto = CodecWorkspace(backend,m)
     @test first(transform!(auto,x)) == first(transform(m,x))
@@ -50,6 +110,7 @@ function pipeline_tests(backend)
     @test kept.device.index === prepared.index
     @test first(transform!(kept,x)).rows==first(transform(m,x)).rows
     forced = CodecWorkspace(backend,m;execution=:gpu)
+    @test_throws ArgumentError compress_stream(IOBuffer(),forced,x[1,:];continuous=true)
     @test_throws ArgumentError transform!(forced,x[1,:])
     @test_throws ArgumentError transform!(forced,fill(NaN,3,4))
     @test_throws ArgumentError CodecWorkspace(backend,m;execution=:other)
@@ -57,6 +118,7 @@ end
 
 function check_backend(backend)
     pipeline_tests(backend)
+    training_tests(backend)
     @test !isnothing(Base.get_extension(ABBAj,:ABBAjKernelExt))
     x = [sin(i/3+j)+.01cos(i*j) for j in 1:4,i in 1:257]
     for alg in (JABBA,QABBA,XABBA)

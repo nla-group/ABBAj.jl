@@ -1,8 +1,8 @@
 """
     CodecWorkspace(model_or_prepared_encoder)
-    CodecWorkspace(backend, model; execution=:auto, search=:auto)
+    CodecWorkspace(backend, model; execution=:auto, search=:auto, scan=:auto)
 
-Use a read-only encoder snapshot and reusable inference buffers. Use one workspace per concurrent caller. With KernelAbstractions, choose `:cpu`, `:gpu`, or `:auto` to time both paths once per eligible workload and cache the winner.
+Use a read-only encoder snapshot and reusable inference buffers. Use one workspace per concurrent caller. With KernelAbstractions, choose `:cpu`, `:gpu`, or `:auto` to time both paths once per eligible workload and cache the winner. For exact durations, `scan=:parallel` computes segment offsets in groups and `scan=:serial` preserves the original summation order.
 """
 mutable struct CodecWorkspace{E,B,D}
     encoder::E

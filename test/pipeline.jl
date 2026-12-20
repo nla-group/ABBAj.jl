@@ -46,6 +46,12 @@ end
         @test_throws ArgumentError ABBAj.unhuffman(IOBuffer(payload),length(data)-1)
         @test_throws ArgumentError ABBAj.unhuffman(IOBuffer([payload;0x00]),length(data))
     end
+    for v in (0x00,0xff), n in 1:15
+        data = [fill(v,128+n); 0x03; 0x01]
+        bytes = ABBAj.huffman(data,-1)
+        @test ABBAj.unhuffman(IOBuffer(bytes),length(data))==data
+        @test_throws ArgumentError ABBAj.unhuffman(IOBuffer(bytes[1:end-1]),length(data))
+    end
     for data in (UInt8[0,0],UInt8[2,0,1,1,1,1,2],UInt8[2,0,1,1,2,1,0xff],
                  UInt8[2,0,1,1,2,1,0x82],UInt8[2,0,1,1,2,1,0])
         @test_throws ArgumentError ABBAj.unhuffman(IOBuffer(data),100)
@@ -154,4 +160,55 @@ end
     pos = 5+span(5)
     deleteat!(bytes,pos:pos+span(pos)-1)
     @test_throws ArgumentError decompress_stream(identity,IOBuffer(bytes))
+end
+
+@testset "ABS2 continuous segments" begin
+    rng = Random.Xoshiro(248)
+    x = [randn(rng,123); collect(0.:4096.); randn(rng,158)]
+    for alg in (JABBA,QABBA,XABBA), cap in (-1,1,33)
+        m = fit(alg(tol=.1,max_len=cap,partition=1),x)
+        b,_ = transform(m,x;exact_lengths=true)
+        ref = inverse_transform(b,m)
+        for step in (7,31,512,10000)
+            store(source) = begin
+                io = IOBuffer()
+                n = compress_stream(io,m,source;block_size=step,continuous=true,entropy=:auto)
+                @test position(io)==n
+                take!(io)
+            end
+            bytes = store(x)
+            @test bytes[1:4]==codeunits("ABS2")
+            @test store(Iterators.partition(x,37)) == bytes
+            output = Vector{Float64}[]
+            count = decompress_stream(y->push!(output,y),IOBuffer(bytes))
+            @test count==length(output) && all(!isempty,output)
+            @test reduce(vcat,output) == ref
+            @test_throws ArgumentError decompress_stream(identity,IOBuffer(bytes);max_samples=1)
+            @test_throws ArgumentError decompress_stream(identity,IOBuffer(bytes);max_bytes=4)
+            @test_throws ArgumentError decompress_stream(identity,IOBuffer(bytes[1:end-1]))
+            bytes[4] = UInt8('1')
+            @test_throws ArgumentError decompress_stream(identity,IOBuffer(bytes))
+        end
+    end
+    m = fit(JABBA(),x)
+    io = IOBuffer()
+    compress_stream(io,m,(Float64[i] for i in 1:100001);continuous=true,block_size=16)
+    @test decompress_stream(y->(@test length(y)==100001),seekstart(io))==1
+    for bad in (Float64[],[1.],[1.,NaN],[1.,Inf],ones(2,2),[[1.],["a"]])
+        @test_throws ArgumentError compress_stream(IOBuffer(),m,bad;continuous=true)
+    end
+    @test_throws ArgumentError compress_stream(IOBuffer(),m,x;continuous=true,exact_lengths=false)
+    @test_throws ArgumentError compress_stream(IOBuffer(),m,x;continuous=true,n_jobs=2)
+end
+
+@testset "Huffman refill and final bits" begin
+    rng = Random.Xoshiro(105)
+    for n in ((2:19)...,127,16383,16384,32771), k in (2,5,117,256)
+        data = rand(rng,UInt8(0):UInt8(k-1),n)
+        bytes = ABBAj.huffman(data,-1)
+        @test ABBAj.unhuffman(IOBuffer(bytes),n)==data
+        if any(!=(first(data)),data)
+            @test_throws ArgumentError ABBAj.unhuffman(IOBuffer(bytes[1:end-1]),n)
+        end
+    end
 end

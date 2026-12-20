@@ -31,4 +31,37 @@ function run(blocks)
         println(join(exercise(ws,x,blocks,path),','))
     end
 end
-run(parse(Int,only(ARGS)))
+function continuous(ws,x,blocks,path)
+    encode = @timed compress_stream(path,ws,(x for _ in 1:blocks);continuous=true)
+    @assert encode.value == filesize(path)
+    totals = Ref((0,0.0))
+    decode = @timed decompress_stream(path) do y
+        offset,sse = totals[]
+        for sample in y
+            sse += abs2(sample-x[1+offset%length(x)])
+            offset += 1
+        end
+        totals[] = offset,sse
+    end
+    n,err = totals[]
+    @assert n==blocks*length(x) && isfinite(err)
+    return (blocks,n,encode.value,encode.time,decode.time,encode.bytes,decode.bytes,
+            Sys.maxrss(),8n/encode.value,sqrt(err/n))
+end
+
+function long_series(blocks)
+    x = [sin(i/20)+.02cos(i) for i in 1:16384]
+    ws = CodecWorkspace(fit(XABBA(tol=.001,alpha=.1,max_len=4096),x))
+    mktempdir() do dir
+        path = joinpath(dir,"payload.abs")
+        continuous(ws,x,8,path)
+        GC.gc()
+        println(join(continuous(ws,x,blocks,path),','))
+    end
+end
+
+if length(ARGS)==2 && ARGS[2]=="continuous"
+    long_series(parse(Int,ARGS[1]))
+else
+    run(parse(Int,only(ARGS)))
+end

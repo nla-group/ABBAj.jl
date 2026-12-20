@@ -5,9 +5,12 @@ mutable struct Pipeline{I,A,U,V}
     codes::U
     starts::V
     host::Matrix{Int64}
+    tree::A
+    scan::Symbol
 end
 
-function ABBAj.CodecWorkspace(backend::Backend,m::Fitted;execution=:auto,search=:auto)
+function ABBAj.CodecWorkspace(backend::Backend,m::Fitted;execution=:auto,search=:auto,scan=:auto)
+    scan in (:auto,:serial,:parallel) || throw(ArgumentError("invalid scan policy"))
     execution in (:cpu,:auto,:gpu) || throw(ArgumentError("invalid execution policy"))
     execution === :cpu && return CodecWorkspace(m)
     if !KA.supports_float64(backend) && execution === :auto
@@ -16,22 +19,23 @@ function ABBAj.CodecWorkspace(backend::Backend,m::Fitted;execution=:auto,search=
     host = prepare_encoder(m)
     centers = ABBAj.unpack(host.model.parameters).centers
     index = device_index(backend,centers,search)
-    return pipeline_workspace(host,index,centers,execution)
+    return pipeline_workspace(host,index,centers,execution,scan)
 end
 
-function ABBAj.CodecWorkspace(enc::PreparedEncoder{F,I};execution=:auto) where {F,I<:DeviceIndex}
+function ABBAj.CodecWorkspace(enc::PreparedEncoder{F,I};execution=:auto,scan=:auto) where {F,I<:DeviceIndex}
+    scan in (:auto,:serial,:parallel) || throw(ArgumentError("invalid scan policy"))
     host = prepare_encoder(enc.model)
     execution === :cpu && return CodecWorkspace(host)
     idx = enc.index
     device_ordinal(idx.backend)==idx.ordinal || throw(ArgumentError("wrong active device"))
-    return pipeline_workspace(host,idx,ABBAj.unpack(host.model.parameters).centers,execution)
+    return pipeline_workspace(host,idx,ABBAj.unpack(host.model.parameters).centers,execution,scan)
 end
 
-function pipeline_workspace(host,index,centers,execution)
+function pipeline_workspace(host,index,centers,execution,scan)
     backend = index.backend
     c = length(index.arrays)==1 ? first(index.arrays) : upload(backend,centers)
     pipe = Pipeline(index,c,allocate(backend,Float64,(1,1)),allocate(backend,Int64,(1,1)),
-                    allocate(backend,Float64,(1,)),zeros(Int64,1,1))
+                    allocate(backend,Float64,(1,)),zeros(Int64,1,1),allocate(backend,Float64,(1,1)),scan)
     synchronize(backend)
     return ABBAj.workspace(host,pipe,execution)
 end
@@ -71,9 +75,9 @@ end
         i = (q-1)%rows+1
         a = (q-1)÷rows+1
         cap = min(32,limit)
-        w,inc,err = ABBAj.Compress.next_segment(view(x,i,:),a,last,tol,cap)
+        w,inc,err,accepted = ABBAj.Compress.segment_candidate(view(x,i,:),a,last,tol,cap)
         codes[i,a] = !isfinite(inc) || !isfinite(err) ? -1 :
-                     w==cap && w<limit && a+w<last ? 0 : w
+                     accepted==cap && cap<limit && a+cap<last ? 0 : w
     end
 end
 
@@ -145,17 +149,22 @@ end
     end
 end
 
+function greedy!(backend,samples,codes,starts,cfg)
+    limit = cfg.max_len == -1 ? size(samples,2) : min(cfg.max_len,size(samples,2))
+    slots = length(samples)-size(samples,1)
+    candidates!(backend,128)(codes,samples,cfg.tol,limit;ndrange=slots)
+    compact!(backend,64)(codes,starts,samples,cfg.tol,limit;ndrange=size(samples,1))
+end
+
 function segment!(d,x,cfg)
     all(isfinite,x) || throw(ArgumentError("device input must be finite"))
     backend = ensure!(d,size(x))
     copyto!(d.samples,x)
-    limit = cfg.max_len == -1 ? size(x,2) : min(cfg.max_len,size(x,2))
+    greedy!(backend,d.samples,d.codes,d.starts,cfg)
     arrays = d.index.arrays
     indexed = length(arrays) == 3
     n,k = indexed ? (arrays[2],arrays[3]) : (0,0)
     slots = length(x)-size(x,1)
-    candidates!(backend,128)(d.codes,d.samples,cfg.tol,limit;ndrange=slots)
-    compact!(backend,64)(d.codes,d.starts,d.samples,cfg.tol,limit;ndrange=size(x,1))
     label_segments!(backend,128)(d.codes,d.samples,arrays[1],Val(indexed),n,k,
         cfg isa ABBAj.JointConfig{:endpoint};ndrange=slots)
     return backend
@@ -182,10 +191,17 @@ function ABBAj.device_encode!(d::Pipeline,ws,x,exact)
     return b
 end
 
-function playback!(d,dest,cfg,exact)
+include("PrefixScan.jl")
+
+function playback!(d,dest,cfg,exact,full=true)
     backend = d.index.backend
-    playback_kernel!(backend,64)(d.samples,d.starts,d.codes,d.centers,exact,
-        cfg isa ABBAj.JointConfig{:endpoint},cfg.trim_method==:keep_ends;ndrange=size(dest,1))
+    endpoint = cfg isa ABBAj.JointConfig{:endpoint}
+    if exact && full && (d.scan===:parallel || (d.scan===:auto && size(dest,2)>=1024))
+        parallel_playback!(d,endpoint)
+    else
+        playback_kernel!(backend,64)(d.samples,d.starts,d.codes,d.centers,exact,
+            endpoint,cfg.trim_method==:keep_ends;ndrange=size(dest,1))
+    end
     synchronize(backend)
     copyto!(dest,d.samples)
     synchronize(backend)
@@ -196,6 +212,7 @@ end
 function ABBAj.device_decode!(d::Pipeline,dest,ws,b)
     ensure!(d,size(dest))
     exact = !isnothing(b.durations)
+    full = true
     for i in eachindex(b)
         count = length(b[i])
         count < size(dest,2) || throw(ArgumentError("too many symbols for device row"))
@@ -210,11 +227,12 @@ function ABBAj.device_decode!(d::Pipeline,dest,ws,b)
             d.host[i,j] = pack_id(id,w)
         end
         total < typemax(Int)-2 || throw(ArgumentError("duration overflow"))
+        full &= total == size(dest,2)-1
         d.host[i,end] = count
     end
     copyto!(d.codes,d.host)
     copyto!(d.starts,b.starts)
-    return playback!(d,dest,ws.encoder.model.options,exact)
+    return playback!(d,dest,ws.encoder.model.options,exact,full)
 end
 
 function ABBAj.device_roundtrip!(d::Pipeline,dest,ws,x,exact)
