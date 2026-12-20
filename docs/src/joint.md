@@ -31,7 +31,7 @@ features
 
 - For `init=:agg`, scale segment lengths and increments by their population standard deviations. Weight length by `scl`. Joint models use the first group member as representative. Single-series fABBA averages each group. With `scl=0`, joint lengths use group averages.
 - `alpha=nothing` or `auto_digitize=true` computes `(30 * (N-P) * tol^2 / (eta^4 * N))^0.25`, where N is the total sample count, P is the segment count and eta defaults to 3. Inspect `m.alpha`.
-- `init=:kmeans` uses ParallelKMeans on scaled pieces. `init=:sampled` (also `"f-kmeans"`) uses a fraction `r` of rows, assigns all pieces to the nearest sampled centers and recomputes the means. `fastABBA(k=4, r=0.5)` selects this mode. `k` is an upper bound. The RNG is local to each fit. The defaults are k=2, r=0.5, max_iter=10 and random_state=2022 for JABBA, 42 for QABBA and XABBA.
+- On the CPU, `init=:kmeans` uses ParallelKMeans on scaled pieces. `init=:sampled` (also `"f-kmeans"`) uses a fraction `r` of rows, assigns all pieces to the nearest sampled centers and recomputes the means. `fastABBA(k=4, r=0.5)` selects this mode. `k` is an upper bound. The RNG is local to each fit. The defaults are k=2, r=0.5, max_iter=10 and random_state=2022 for JABBA, 42 for QABBA and XABBA.
 - Held-out matching uses nearest centers in physical coordinates. Ties select the first center. No distance matrix of size pieces × centers is built. Re-encoding the training set can differ from its original greedy assignment.
 
 ## Input and output layouts
@@ -64,3 +64,7 @@ length.(b3)
 ## Parameter defaults
 
 JABBA and QABBA default to `tol=0.2`, automatic alpha, `sorting="norm"`, `scl=1`, `max_len=-1`, `fillna=:ffill`, `alphabet_set=0` and `last_dim=true`. XABBA starts with `alpha=0.1`. Sorting modes and alphabet options are shared with the single-series path. Invalid or infinite samples are rejected. Filling happens before partitioning a single numeric vector.
+
+## One long series
+
+`compress(x;n_jobs=4)` preserves serial greedy boundaries when neither partition option is set. For joint fitting and transformation specify `partition=1` to keep a vector as one series regardless of worker count. Single rows above 16,384 samples can reuse parallel greedy probes. The temporary width table uses two bytes per interval and a workspace can reuse it. If three probes all span 256 intervals, the scanner skips the table and follows the serial chain. Explicit partitions retain their independent boundaries. For bounded input windows see [continuous streams](pipeline.md).

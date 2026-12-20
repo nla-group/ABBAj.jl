@@ -50,7 +50,7 @@ function fillna(series::AbstractVector, method=:zero)
     return x
 end
 
-"""Greedy polygonal compression. Each row is [intervals, increment, squared error]."""
+"""Greedy polygonal compression. Each row is [intervals, increment, squared error]. With no explicit partition, n_jobs may parallelize long inputs without changing greedy boundaries."""
 function compress(series::AbstractVector; tol=0.5, max_len=-1, fillm=:bfill,
                   partition=nothing, partition_rate=nothing, n_jobs=1)
     length(series) >= 2 || throw(ArgumentError("need at least two samples"))
@@ -60,7 +60,10 @@ function compress(series::AbstractVector; tol=0.5, max_len=-1, fillm=:bfill,
     x = clean_row(series, fill_mode(fillm))
     limit = max_len == -1 ? length(x) : max_len
     jobs = workers(n_jobs)
-    isnothing(partition) && isnothing(partition_rate) && return segments(x,t,limit)
+    if isnothing(partition) && isnothing(partition_rate)
+        plan = plan_row(x,t,limit,jobs)
+        return isnothing(plan) ? segments(x,t,limit) : planned_pieces(x,t,limit,plan,jobs)
+    end
     # Adjacent chunks share an endpoint, covering exactly n intervals.
     n = length(x)-1
     count = partitions(n, partition, partition_rate, jobs)
@@ -123,6 +126,103 @@ end
 @inline function next_segment(x,a,last,t,limit)
     width,inc,err,_ = segment_candidate(x,a,last,t,limit)
     return width,inc,err
+end
+
+# Speculate one greedy chain per disjoint range of starting indices.
+# A probe can read past its range but only publishes a completed decision.
+# Merging follows the actual start, filling any missed links serially.
+const PARALLEL_MIN = 16384
+const PROBE_LIMIT = 256
+
+function plan_segments!(plan,x,t,limit,jobs,final=true)
+    n = length(x)-1
+    resize!(plan,n)
+    fill!(plan,0)
+    cap = min(limit,PROBE_LIMIT)
+    lanes = min(jobs,Threads.nthreads(),n)
+    foreach_job(lanes,lanes) do lane
+        a = fld((lane-1)*n,lanes)+1
+        stop = fld(lane*n,lanes)
+        while a<=stop
+            w,inc,err,accepted = segment_candidate(x,a,n+1,t,cap)
+            # A capped probe can only be trusted at a true boundary.
+            if accepted<limit && (accepted==cap || a+accepted==n+1)
+                (final && a+accepted==n+1) || break
+            end
+            isfinite(inc) && isfinite(err) || break
+            plan[a] = UInt16(w)
+            a += w
+        end
+    end
+    return plan
+end
+
+# A chain consisting mostly of long straight runs has few starts to
+# parallelize. Test before allocating a width table, never skip validation.
+function long_runs(x,t,limit)
+    limit>PROBE_LIMIT && length(x)>2PROBE_LIMIT || return false
+    for a in (1,length(x)÷2,length(x)-PROBE_LIMIT)
+        _,_,_,w = segment_candidate(x,a,length(x),t,PROBE_LIMIT)
+        w==PROBE_LIMIT || return false
+    end
+    return true
+end
+
+function plan_row(x,t,limit,jobs,buffer=nothing)
+    min(jobs,Threads.nthreads())>1 && length(x)>PARALLEL_MIN && limit>1 || return nothing
+    long_runs(x,t,limit) && return nothing
+    return plan_segments!(isnothing(buffer) ? UInt16[] : buffer,x,t,limit,jobs)
+end
+
+@inline planned_width(plan,a) = isnothing(plan) ? 0 : Int(@inbounds plan[a])
+
+@inline function row_segment(plan,x,a,t,limit)
+    w = planned_width(plan,a)
+    if w==0
+        w,inc,err = next_segment(x,a,length(x),t,limit)
+        isfinite(inc) && isfinite(err) || throw(ArgumentError("segment overflow"))
+        return w,inc
+    end
+    return w,x[a+w]-x[a]
+end
+
+# Allocate the output once. Long links that do not fit UInt16 are rare and
+# can be recomputed without a second, full-width index vector.
+function planned_pieces(x,t,limit,plan,jobs)
+    last = length(x)
+    lanes = min(jobs,Threads.nthreads())
+    offsets = Vector{Tuple{Int,Int}}(undef,lanes+1)
+    offsets[1] = (1,1)
+    count,a,lane = 0,1,1
+    edge = fld(last-1,lanes)
+    while a<last
+        w = Int(plan[a])
+        if w==0
+            w,inc,err = next_segment(x,a,last,t,limit)
+            isfinite(inc) && isfinite(err) || throw(ArgumentError("segment overflow"))
+            w<=typemax(UInt16) && (plan[a] = UInt16(w))
+        end
+        count += 1
+        a += w
+        while lane<lanes && a>edge
+            lane += 1
+            edge = fld(lane*(last-1),lanes)
+            offsets[lane] = (count+1,a)
+        end
+    end
+    offsets[end] = (count+1,last)
+    out = Matrix{Float64}(undef,count,3)
+    foreach_job(lanes,lanes) do j
+        start,pos = offsets[j]
+        for i in start:offsets[j+1][1]-1
+            width = Int(plan[pos])
+            width==0 && (width = first(next_segment(x,pos,last,t,limit)))
+            delta = x[pos+width]-x[pos]
+            out[i,1],out[i,2],out[i,3] = width,delta,residual(x,pos,width,delta/width)
+            pos += width
+        end
+    end
+    return out
 end
 
 function foreach_segment(emit, x, t, limit)

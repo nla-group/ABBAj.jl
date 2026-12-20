@@ -83,7 +83,7 @@ foreach ($n in 8,128,1024) {
 }
 ```
 
-The `fit` and `fit_transform` rows use JABBA with 16 centers and five iterations. The `endpoints` case repeats the 2,500 training rows eight times and uses XABBA with 64 centers and ten iterations. Rows and width describe training. Symbols, archive bytes, compression ratio and RMSE describe the held-out set encoded with exact durations and `entropy=:auto`. Initialization differs by backend. Host allocations exclude device memory. The `decode` rows use the same CPU-trained model and include ID mapping, transfers and synchronization. The scratch column counts resident samples, codes, starts and scan buffers.
+The `fit` and `fit_transform` rows use JABBA with up to 16 centers and five scaled iterations. The `endpoints` case repeats the 2,500 training rows eight times and uses XABBA with 64 centers and ten iterations. Rows and width describe training. Symbols, archive bytes, compression ratio and RMSE describe the held-out set encoded with exact durations and `entropy=:auto`. Initialization differs by backend. Host allocations exclude device memory. The `decode` rows use the same CPU-trained model and include ID mapping, transfers and synchronization. The scratch column counts resident samples, codes, starts and scan buffers.
 
 The vector case concatenates 16 held-out rows of 20,000 samples. Route suffixes give the requested block size. Maximum differences use unpartitioned reconstruction as the reference. The continuous memory test streams repeated 16,384-sample vectors through XABBA with `max_len=4096`, checks the sample count and calculates error without retaining the decoded series. Output columns are input blocks, samples, file bytes, write and read seconds, write and read allocated bytes, peak process bytes, Float64 compression ratio and RMSE.
 
@@ -106,6 +106,23 @@ foreach ($jobs in 1,4) {
 `clustering` compares aggregation at radius 0.1, sampled K-means at a 20% fraction and full K-means. It uses the same training shapes, held-out sets and iteration counts as `kernels`. The `route` column gives the training method. For an initialization comparison, pass `seeding=:random,refine=0`, `seeding=:kmeanspp,refine=0` or `seeding=:kmeanspp,refine=2` to the current backend overload. Evaluate each model with the same exact-duration transform. A low training loss need not give the lowest signal RMSE.
 
 `streams` concatenates four copies of the held-out long rows, supplies 16,384 samples per input chunk and sets `max_len=4096`. It checks 1, 2 and 4 workers against identical bytes and an unpartitioned reconstruction. `streams-base` runs the single-worker comparison. The route gives the frame target. Writes include compression into an IOBuffer. The memory benchmark uses files and reports process peak memory separately from cumulative Julia allocations.
+
+## PCA, convergence, routing and greedy segmentation
+
+Use `f2620bb` as the comparison checkout with the environments above. Timings include transfers and are sensitive to power state, compilation and competing processes. Run the following commands sequentially. The `adaptive-base` mode omits the iteration counters on the older API.
+
+```powershell
+julia --startup-file=no --project=$old -t 4 benchmark/inference.jl "$work/data" "$work/adaptive-old" adaptive-base opencl
+julia --startup-file=no --project=$new -t 4 benchmark/inference.jl "$work/data" "$work/adaptive-new" adaptive opencl
+foreach ($mode in "greedy","streams") {
+    julia --startup-file=no --project=$old -t 4 benchmark/inference.jl "$work/data" "$work/$mode-old" $mode
+    julia --startup-file=no --project=$new -t 4 benchmark/inference.jl "$work/data" "$work/$mode-new" $mode
+}
+```
+
+`adaptive` uses the Waves matrix and two layouts of the 320,000-sample signal. Training uses JABBA with tolerance 0.001 and either PCA aggregation at radius 0.1 or 16-center K-means. The `lloyd` and `sampled` routes allow 40 scaled iterations with all or 20% of the segments. The `short` route allows five. Lines beginning with `iterations` give case, device, route, actual scaled iterations and physical updates. File size and error use independent held-out rows. The CPU API retains its own stopping rule. The routing test uses the same CPU-trained codebook for the original and flat matrices. The `first_ms` field includes setup and calibration. A selected CPU route may still leave device buffers resident after calibration.
+
+`greedy` times only polygonal compression on 1,280,000 samples using one, two and four workers with no explicit partition. The cases include the continuous signal, its rounded values and a single straight line. Each result must exactly match the serial widths, increments and squared errors. The `streams` mode includes lookup and entropy coding and verifies the frame bytes and reconstruction.
 
 ## Paired timings and stream memory
 

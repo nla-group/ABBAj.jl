@@ -7,9 +7,12 @@ mutable struct Pipeline{I,A,U,V}
     host::Matrix{Int64}
     tree::A
     scan::Symbol
+    budget::Int
 end
 
-function ABBAj.CodecWorkspace(backend::Backend,m::Fitted;execution=:auto,search=:auto,scan=:auto)
+function ABBAj.CodecWorkspace(backend::Backend,m::Fitted;execution=:auto,search=:auto,scan=:auto,
+                                max_device_bytes::Int=typemax(Int))
+    max_device_bytes>=0 || throw(ArgumentError("invalid device workspace budget"))
     scan in (:auto,:serial,:parallel) || throw(ArgumentError("invalid scan policy"))
     execution in (:cpu,:auto,:gpu) || throw(ArgumentError("invalid execution policy"))
     execution === :cpu && return CodecWorkspace(m)
@@ -19,35 +22,45 @@ function ABBAj.CodecWorkspace(backend::Backend,m::Fitted;execution=:auto,search=
     host = prepare_encoder(m)
     centers = ABBAj.unpack(host.model.parameters).centers
     index = device_index(backend,centers,search)
-    return pipeline_workspace(host,index,centers,execution,scan)
+    return pipeline_workspace(host,index,centers,execution,scan,max_device_bytes)
 end
 
-function ABBAj.CodecWorkspace(enc::PreparedEncoder{F,I};execution=:auto,scan=:auto) where {F,I<:DeviceIndex}
+function ABBAj.CodecWorkspace(enc::PreparedEncoder{F,I};execution=:auto,scan=:auto,
+                               max_device_bytes::Int=typemax(Int)) where {F,I<:DeviceIndex}
+    max_device_bytes>=0 || throw(ArgumentError("invalid device workspace budget"))
     scan in (:auto,:serial,:parallel) || throw(ArgumentError("invalid scan policy"))
     host = prepare_encoder(enc.model)
     execution === :cpu && return CodecWorkspace(host)
     idx = enc.index
     device_ordinal(idx.backend)==idx.ordinal || throw(ArgumentError("wrong active device"))
-    return pipeline_workspace(host,idx,ABBAj.unpack(host.model.parameters).centers,execution,scan)
+    return pipeline_workspace(host,idx,ABBAj.unpack(host.model.parameters).centers,execution,scan,max_device_bytes)
 end
 
-function pipeline_workspace(host,index,centers,execution,scan)
+function pipeline_workspace(host,index,centers,execution,scan,budget)
     backend = index.backend
     c = length(index.arrays)==1 ? first(index.arrays) : upload(backend,centers)
     pipe = Pipeline(index,c,allocate(backend,Float64,(1,1)),allocate(backend,Int64,(1,1)),
-                    allocate(backend,Float64,(1,)),zeros(Int64,1,1),allocate(backend,Float64,(1,1)),scan)
+                    allocate(backend,Float64,(1,)),zeros(Int64,0,0),allocate(backend,Float64,(1,1)),scan,budget)
     synchronize(backend)
     return ABBAj.workspace(host,pipe,execution)
+end
+
+function ABBAj.fits_device(d::Pipeline,x,op,exact)
+    rows,width = size(x)
+    scan = op!==:encode && exact && (d.scan===:parallel || (d.scan===:auto && width>=1024))
+    extra = scan ? scan_columns(width) : 0
+    return (2width+1+extra)<=d.budget÷8÷rows
 end
 
 function ensure!(d,shape)
     backend = d.index.backend
     device_ordinal(backend)==d.index.ordinal || throw(ArgumentError("wrong active device"))
-    if size(d.host)!=shape
+    if size(d.codes)!=shape
         d.samples = allocate(backend,Float64,shape)
         d.codes = allocate(backend,Int64,shape)
         d.starts = allocate(backend,Float64,(first(shape),))
-        d.host = Matrix{Int64}(undef,shape)
+        d.host = zeros(Int64,0,0)
+        length(d.tree)>1 && (d.tree = allocate(backend,Float64,(1,1)))
     end
     return backend
 end
@@ -173,6 +186,7 @@ end
 function ABBAj.device_encode!(d::Pipeline,ws,x,exact)
     backend = segment!(d,x,ws.encoder.model.options)
     synchronize(backend)
+    isempty(d.host) && (d.host = similar(d.host,size(x)))
     copyto!(d.host,d.codes)
     synchronize(backend)
     b = ABBAj.new_batch!(ws,size(x),size(x,1),exact)
@@ -211,6 +225,7 @@ end
 
 function ABBAj.device_decode!(d::Pipeline,dest,ws,b)
     ensure!(d,size(dest))
+    isempty(d.host) && (d.host = similar(d.host,size(dest)))
     exact = !isnothing(b.durations)
     full = true
     for i in eachindex(b)

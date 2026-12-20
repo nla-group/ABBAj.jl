@@ -1,3 +1,53 @@
+# Two input coordinates suffice for PCA. Use centered, scaled products to
+# avoid cancellation in the covariance of series with large offsets.
+@kernel function covariance_parts!(parts,@Const(p),@Const(scale))
+    lane = @index(Global,Linear)
+    @inbounds begin
+        xx,xy,yy = 0.0,0.0,0.0
+        for i in lane:size(parts,1):size(p,1)
+            x = (p[i,1]-scale[3])*scale[1]
+            y = (p[i,2]-scale[4])*scale[2]
+            xx += x*x
+            xy += x*y
+            yy += y*y
+        end
+        parts[lane,1],parts[lane,2],parts[lane,3] = xx,xy,yy
+    end
+end
+
+@kernel function principal_axis!(scale,@Const(parts),@Const(p))
+    @inbounds begin
+        xx,xy,yy = 0.0,0.0,0.0
+        for i in axes(parts,1)
+            xx += parts[i,1]
+            xy += parts[i,2]
+            yy += parts[i,3]
+        end
+        # Choose the larger diagonal to avoid a subtractive cancellation
+        # in the eigenvector. A repeated eigenvalue uses the first axis.
+        delta = (xx-yy)*0.5
+        a = abs(delta)+sqrt(delta*delta+xy*xy)
+        u,v = delta>=0 ? (a,xy) : (xy,a)
+        norm = sqrt(u*u+v*v)
+        if norm==0
+            u,v = 1.0,0.0
+        else
+            u,v = u/norm,v/norm
+        end
+        first = (p[1,1]-scale[3])*scale[1]*u+(p[1,2]-scale[4])*scale[2]*v
+        scale[5],scale[6] = first>0 ? (-u,-v) : (u,v)
+    end
+end
+
+@kernel function project_features!(keys,order,owner,@Const(p),@Const(scale))
+    i = @index(Global,Linear)
+    @inbounds begin
+        keys[i] = (p[i,1]-scale[3])*scale[1]*scale[5]+(p[i,2]-scale[4])*scale[2]*scale[6]
+        order[i] = i
+        owner[i] = 0
+    end
+end
+
 # Sort the scaled features on the device. Equal scores retain input order.
 @kernel function score_features!(keys,order,owner,@Const(p),sx,sy,lex,l1)
     i = @index(Global,Linear)
@@ -208,31 +258,46 @@ end
 function device_aggregate(backend,cfg,p,samples,want_batch)
     n = size(p,1)
     alpha = isnothing(cfg.alpha) ? (30*(samples-n)*cfg.tol^2/(cfg.eta^4*samples))^0.25 : cfg.alpha
-    scale = training_scale(backend,p,cfg.scl)
+    pca = cfg.sorting=="pca"
+    scale = training_scale(backend,p,cfg.scl,pca)
+    if pca
+        lanes = min(n,512)
+        parts = allocate(backend,Float64,(lanes,3))
+        covariance_parts!(backend,128)(parts,p,scale;ndrange=lanes)
+        principal_axis!(backend,1)(scale,parts,p;ndrange=1)
+    end
     synchronize(backend)
-    sx,sy = Array(scale)
-    isfinite(sx) && isfinite(sy) && isfinite(alpha) || throw(ArgumentError("training overflow"))
+    constants = Array(scale)
+    sx,sy = constants
+    all(isfinite,constants) && isfinite(alpha) || throw(ArgumentError("training overflow"))
     lex,l1 = cfg.sorting=="lexi",cfg.sorting=="1-norm"
     # Leave a margin for rounding at the largest supported Int32 width.
-    separate = !l1 && sx>max(sqrt(floatmin(Float64)),alpha*(1+1e-6))
+    # Within one width a non-horizontal projection is monotone in value.
+    separate = !l1 && (!pca || abs(constants[6])>sqrt(eps())) &&
+               sx>max(sqrt(floatmin(Float64)),alpha*(1+1e-6))
+    monotone = lex || pca
     keys = allocate(backend,Float64,(n,))
     order = allocate(backend,Int,(n,))
     scratch = similar(order)
     owner = similar(order)
     widths = allocate(backend,Float64,(sx==0 ? n : 1,))
-    score_features!(backend,128)(keys,order,owner,p,sx,sy,lex,l1;ndrange=n)
+    if pca
+        project_features!(backend,128)(keys,order,owner,p,scale;ndrange=n)
+    else
+        score_features!(backend,128)(keys,order,owner,p,sx,sy,lex,l1;ndrange=n)
+    end
     span = 1
     while span<n
         merge_order!(backend,128)(scratch,order,keys,p,separate || (lex && sx>0),
-                                  separate && !lex,span;ndrange=n)
+                                  separate && !monotone,span;ndrange=n)
         order,scratch = scratch,order
         span *= 2
     end
     if separate
         starts = similar(order)
-        successors!(backend,128)(scratch,order,p,sy,alpha^2,lex;ndrange=n)
-        seed_runs!(backend,128)(starts,scratch,order,p,keys,sy,alpha^2,lex;ndrange=n)
-        assign_runs!(backend,128)(owner,starts,scratch,order,p,lex;ndrange=n)
+        successors!(backend,128)(scratch,order,p,sy,alpha^2,monotone;ndrange=n)
+        seed_runs!(backend,128)(starts,scratch,order,p,keys,sy,alpha^2,monotone;ndrange=n)
+        assign_runs!(backend,128)(owner,starts,scratch,order,p,monotone;ndrange=n)
     else
         ordered_groups!(backend,1)(owner,widths,order,keys,p,sx,sy,alpha,lex;ndrange=1)
     end

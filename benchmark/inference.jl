@@ -79,10 +79,8 @@ function reusable(io,meta,device,ws,x,b,ref,jobs,prefix)
     emit(encode,io,meta,device,prefix*"_encode";route=execution_path(ws),first_ms=1000elapsed,storage)
     for (op,f) in (("decode",decode),("roundtrip",cycle))
         elapsed = @elapsed f()
-        scratch = storage
-        if scratch>0 && hasproperty(ws.device,:tree)
-            scratch += sizeof(ws.device.tree)
-        end
+        scratch = ws.device===nothing || execution_path(ws)===:cpu ? 0 :
+            sizeof(ws.device.samples)+sizeof(ws.device.codes)+sizeof(ws.device.starts)+sizeof(ws.device.tree)
         diff = maximum(abs.(ref.-y))
         @assert isapprox(ref,y;rtol=1e-11,atol=1e-10)
         emit(f,io,meta,device,prefix*"_"*op;route=execution_path(ws),rmse=sqrt(mean(abs2,x.-y)),
@@ -155,6 +153,10 @@ function main(data,root,devices)
                     stream_workers(io,string(alg),alg(tol=.001,alpha=.1,max_len=4096,partition=1),
                                    train,x,jobs,root)
                 end
+            elseif ARGS[3]=="greedy"
+                name=="large" && greedy(io,x)
+            elseif ARGS[3] in ("adaptive","adaptive-base")
+                name in ("waves","large","wide") && adaptive(io,name,train,x,devices)
             elseif ARGS[3]=="clustering"
                 name=="repeated" && continue
                 clustering(io,name,train,x,devices)

@@ -1,10 +1,15 @@
 # Measure end-to-end fitting, then evaluate each learned model on held-out
 # rows. Device and CPU K-means choose different seeds and can differ in error.
-function training(io,name,cfg,train,x,device,backend)
+function training(io,name,cfg,train,x,device,backend;route=cfg.init)
     args = isnothing(backend) ? (cfg,train) : (backend,cfg,train)
     train_model() = fit(args...;n_jobs=JOBS)
     train_batch() = fit_transform(args...;n_jobs=JOBS,exact_lengths=true)
     model = train_model()
+    if ARGS[3]=="adaptive" && !isnothing(backend) && cfg.init!==:agg
+        stats = Ref{NamedTuple}()
+        @assert centers(fit(args...;stats))≈centers(model)
+        println(join(("iterations",name,device,route,stats[].iterations,stats[].updates),','))
+    end
     batch,other = train_batch()
     @assert centers(model) ≈ centers(other)
     @assert size(inverse_transform(batch,other)) == size(train)
@@ -15,7 +20,7 @@ function training(io,name,cfg,train,x,device,backend)
     @assert position(buf)==bytes
     meta = (name,size(train)...,sum(length,b),size(centers(model),1))
     for (op,f) in (("fit",train_model),("fit_transform",train_batch))
-        emit(f,io,meta,device,op;route=cfg.init,bytes,ratio=sizeof(x)/bytes,rmse=sqrt(mean(abs2,x.-y)))
+        emit(f,io,meta,device,op;route,bytes,ratio=sizeof(x)/bytes,rmse=sqrt(mean(abs2,x.-y)))
     end
 end
 
@@ -132,6 +137,46 @@ function stream_workers(io,name,cfg,train,x,jobs,root)
             @assert data==baseline
             emit(encode,io,meta,"CPU","write$j";route=step,bytes=length(data),
                  ratio=sizeof(series)/length(data),rmse=sqrt(mean(abs2,series.-ref)),maxdiff=0)
+        end
+    end
+end
+
+function adaptive(io,name,train,x,devices)
+    for (route,cfg) in (("pca",JABBA(tol=.001,alpha=.1,sorting="pca")),
+                        ("lloyd",JABBA(tol=.001,init=:kmeans,k=16,max_iter=40)),
+                        ("sampled",JABBA(tol=.001,init=:sampled,k=16,max_iter=40,r=.2)),
+                        ("short",JABBA(tol=.001,init=:kmeans,k=16,max_iter=5)))
+        training(io,name,cfg,train,x,"CPU",nothing;route)
+        for (device,activate) in devices
+            training(io,name,cfg,train,x,device,activate();route)
+        end
+        println(name," ",route)
+        flush(stdout)
+    end
+    m = fit(JABBA(tol=.001,alpha=.1),train)
+    for (device,activate) in devices
+        backend = activate()
+        for values in (x,zeros(size(x)))
+            ws = CodecWorkspace(backend,m)
+            ref = first(transform(m,values;exact_lengths=true))
+            expected = inverse_transform(ref,m)
+            meta = (values===x ? name : name*"_flat",size(x)...,sum(length,ref),size(centers(m),1))
+            reusable(io,meta,device,ws,values,ref,expected,JOBS,"auto")
+        end
+    end
+end
+
+function greedy(io,x)
+    series = repeat(vec(permutedims(x)),4)
+    for (name,values) in (("waves",series),("steps",round.(series)),
+                          ("line",collect(1.:length(series))))
+        reference = compress(values;tol=.001)
+        rmse = sqrt(mean(abs2,ABBAj.Reconstruction.inverse_compress(reference,first(values)).-values))
+        meta = (name,1,length(values),size(reference,1),"")
+        for jobs in unique([1,2,JOBS])
+            run() = compress(values;tol=.001,n_jobs=jobs)
+            @assert run()==reference
+            emit(run,io,meta,"CPU","greedy";route=jobs,rmse,maxdiff=0)
         end
     end
 end

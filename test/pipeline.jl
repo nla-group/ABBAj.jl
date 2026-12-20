@@ -247,3 +247,38 @@ end
         end
     end
 end
+
+@testset "parallel greedy links and cross-block repair" begin
+    rng = Random.Xoshiro(9201)
+    noise = randn(rng,65540)
+    signal = [sin(i/8)+0.01cos(i) for i in 1:65539]
+    for x in (noise,signal,noise .+ 1e12,[collect(0.:70000.);noise[1:1000]]),
+            cap in (1,17,256,1024,-1)
+        opts = (;tol=.001,max_len=cap)
+        ref = compress(x;opts...)
+        @test compress(x;opts...,n_jobs=4)==ref
+        cfg = JABBA(;opts...,alpha=.1,partition=1)
+        m = fit(cfg,noise[1:400])
+        b = first(transform(m,x;exact_lengths=true))
+        @test b.durations[1]==ref[:,1]
+        ws = CodecWorkspace(m)
+        for batch in (first(transform(m,x;n_jobs=4,exact_lengths=true)),
+                      first(transform!(ws,x;n_jobs=4,exact_lengths=true)))
+            @test batch.rows==b.rows && batch.durations==b.durations
+        end
+        function stream(strategy,jobs,step)
+            buf = IOBuffer()
+            compress_stream(buf,ws,Iterators.partition(x,113);continuous=true,
+                            block_size=step,n_jobs=jobs,segmentation=strategy)
+            take!(buf)
+        end
+        @test stream(:auto,4,32768)==stream(:serial,1,32768)
+        @test stream(:parallel,3,8192)==stream(:serial,3,8192)
+    end
+    line = collect(1.:70000.)
+    @test isnothing(ABBAj.Compress.plan_row(line,.001,length(line),4))
+    @test compress(line;n_jobs=4)==compress(line)
+    m = fit(JABBA(),signal)
+    @test_throws ArgumentError compress_stream(IOBuffer(),m,signal;continuous=true,segmentation=:unknown)
+    @test_throws ArgumentError compress_stream(IOBuffer(),m,signal;segmentation=:parallel)
+end

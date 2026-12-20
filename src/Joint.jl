@@ -138,8 +138,12 @@ function scan_rows(emit, cfg::JointConfig{M}, rows, shape, jobs) where M
     foreach_job(length(rows),jobs) do i
         row = length(shape)==1 ? rows[i] : Compress.clean_row(rows[i],cfg.fillm)
         starts[i] = first(row)
-        Compress.foreach_segment(row,cfg.tol,limit) do width, inc, _, dest
-            emit(i,width,M == :endpoint ? dest : inc)
+        plan = length(rows)==1 ? Compress.plan_row(row,cfg.tol,limit,jobs) : nothing
+        a = 1
+        while a<length(row)
+            w,inc = Compress.row_segment(plan,row,a,cfg.tol,limit)
+            emit(i,Float64(w),M == :endpoint ? row[a+w] : inc)
+            a += w
         end
     end
     return starts

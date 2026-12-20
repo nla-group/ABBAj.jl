@@ -140,14 +140,14 @@ function submit!(q,frame)
     return length(q.packing)>=q.depth ? commit_next!(q) : StreamFrame()
 end
 
-function write_continuous(io,ws,samples,target,mode,crc,total,jobs,max_pending)
+function write_continuous(io,ws,samples,target,mode,crc,total,jobs,max_pending,segmentation)
     state = iterate(samples)
     isnothing(state) && throw(ArgumentError("empty series"))
     origin = Float64(first(state))
     q = FrameQueue(io,ws,mode,min(jobs,Threads.nthreads()),origin,crc,total,
                    Tuple{StreamFrame,Task}[],Tuple{StreamFrame,Task}[])
     try
-        segment_stream!(q,samples,state,target,max_pending)
+        segment_stream!(q,samples,state,target,max_pending,segmentation)
         while !isempty(q.matching)
             pack_next!(q)
             length(q.packing)>=q.depth && commit_next!(q)
@@ -164,11 +164,12 @@ function write_continuous(io,ws,samples,target,mode,crc,total,jobs,max_pending)
     end
 end
 
-function segment_stream!(q,samples,state,target,max_pending)
+function segment_stream!(q,samples,state,target,max_pending,segmentation)
     cfg = q.ws.encoder.model.options
     endpoint = cfg isa JointConfig{:endpoint}
     limit = cfg.max_len == -1 ? typemax(Int) : cfg.max_len
     pending = Float64[]
+    plan = UInt16[]
     frame = StreamFrame()
     intervals = 0
     base = min(target+1,max_pending,65537)
@@ -182,13 +183,26 @@ function segment_stream!(q,samples,state,target,max_pending)
         state = iterate(samples,token)
         final = isnothing(state)
         !final && length(pending)<nextcheck && continue
+        n = length(pending)
+        # A growing unresolved tail has already defeated the speculative cap.
+        parallel = q.depth>1 && limit>1 && 2<=n<=65537 &&
+            (segmentation===:parallel || (segmentation===:auto && n>Compress.PARALLEL_MIN &&
+                                          !Compress.long_runs(pending,cfg.tol,limit)))
+        if parallel
+            Compress.plan_segments!(plan,pending,cfg.tol,limit,q.depth,final)
+        end
         a = 1
-        while a < length(pending)
-            width,inc,err,accepted = Compress.segment_candidate(pending,a,length(pending),cfg.tol,limit)
-            if !final && accepted < limit && a+accepted==length(pending)
-                break
+        while a<n
+            width = parallel ? Int(plan[a]) : 0
+            if width==0
+                width,inc,err,accepted = Compress.segment_candidate(pending,a,n,cfg.tol,limit)
+                if !final && accepted<limit && a+accepted==n
+                    break
+                end
+                isfinite(inc) && isfinite(err) || throw(ArgumentError("segment overflow"))
+            else
+                inc = pending[a+width]-pending[a]
             end
-            isfinite(inc) && isfinite(err) || throw(ArgumentError("segment overflow"))
             a += width
             push!(frame.values,endpoint ? pending[a] : inc)
             push!(frame.widths,width)
@@ -212,13 +226,16 @@ end
 
 """
     compress_stream(io, model_or_workspace, source; block_size=nothing,
-                    entropy=:auto, exact_lengths=true, n_jobs=1, continuous=false, max_pending=typemax(Int))
+                    entropy=:auto, exact_lengths=true, n_jobs=1, continuous=false, max_pending=typemax(Int),
+                    segmentation=:auto)
 
-Write an ABS1 stream and return its byte count. Pass a vector (blocks of 65536 samples), a matrix (64 rows), or an iterator yielding complete dense blocks. A final single sample joins the previous block. Segmentation restarts at each block by default. Set continuous=true for an ABS2 stream of finite samples with exact durations and uninterrupted segmentation across blocks. In continuous mode, n_jobs controls parallel lookup and packing. max_pending limits the number of raw samples held for segment decisions. If more are required, encoding fails without splitting the segment.
+Write an ABS1 stream and return its byte count. Pass a vector (blocks of 65536 samples), a matrix (64 rows), or an iterator yielding complete dense blocks. A final single sample joins the previous block. Segmentation restarts at each block by default. Set continuous=true for an ABS2 stream of finite samples with exact durations and uninterrupted segmentation across blocks. In continuous mode, n_jobs controls parallel segmentation, lookup and packing. Use segmentation=:serial to keep the greedy scan serial while parallelizing frame processing. max_pending limits the number of raw samples held for segment decisions. If more are required, encoding fails without splitting the segment.
 """
 function compress_stream(io::IO,model,source;block_size::Union{Nothing,Int}=nothing,
                          entropy=:auto,exact_lengths::Bool=true,n_jobs=1,continuous::Bool=false,
-                         max_pending::Int=typemax(Int))
+                         max_pending::Int=typemax(Int),segmentation=:auto)
+    segmentation in (:auto,:serial,:parallel) && (continuous || segmentation===:auto) ||
+        throw(ArgumentError("choose :auto, :serial or :parallel for continuous segmentation"))
     isnothing(block_size) || 0 < block_size <= typemax(Int32) || throw(ArgumentError("invalid block_size"))
     max_pending>=2 && (continuous || max_pending==typemax(Int)) ||
         throw(ArgumentError("max_pending requires continuous mode and at least two samples"))
@@ -238,7 +255,7 @@ function compress_stream(io::IO,model,source;block_size::Union{Nothing,Int}=noth
     total = nbytes+4
     lookup = ws.book.hashmap
     if continuous
-        crc,total = write_continuous(io,ws,blocks,something(block_size,65536),entropy,crc,total,jobs,max_pending)
+        crc,total = write_continuous(io,ws,blocks,something(block_size,65536),entropy,crc,total,jobs,max_pending,segmentation)
     else
         for block in blocks
             block isa AbstractArray || throw(ArgumentError("expected an array per block"))

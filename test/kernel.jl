@@ -102,6 +102,55 @@ function training_tests(backend)
     end
 end
 
+function adaptive_tests(backend)
+    cfg = JABBA(init=:kmeans,k=4,max_iter=24)
+    stats = Ref{NamedTuple}()
+    x = zeros(4,64)
+    early = fit(backend,cfg,x;stats,refine=12)
+    @test stats[].iterations==4 && stats[].updates==4
+    fixed = fit(backend,cfg,x;stats,refine=12,convergence_tol=nothing)
+    @test stats[].iterations==24 && stats[].updates==12
+    @test centers(fixed)==centers(early)
+    @test_throws ArgumentError fit(backend,cfg,x;convergence_tol=-1)
+    @test_throws ArgumentError fit(backend,cfg,x;convergence_tol=NaN)
+    @test_throws ArgumentError fit(backend,cfg,x;stats=1)
+    conf = fastABBA(k=3,max_iter=12,r=.25)
+    x = [sin(i/4+j) for j in 1:4,i in 1:1101]
+    b,m = fit_transform(backend,conf,x;stats,convergence_tol=0.0,exact_lengths=true)
+    @test stats[].sampled==max(3,floor(Int,stats[].segments*.25))
+    @test stats[].updates<=5 && stats[].iterations<=12 && sum(length,b)==stats[].segments
+    @test centers(m)≈centers(fit(backend,conf,x;convergence_tol=nothing))
+    for alg in (JABBA,QABBA,XABBA)
+        pca = alg(tol=.0001,sorting="pca",alpha=.15)
+        for a in (zeros(4,51),x,repeat(reshape(collect(1.:10.),1,:),3,1))
+            batch,model = fit_transform(backend,pca,a;exact_lengths=true)
+            @test centers(fit(backend,pca,a))==centers(model)
+            @test size(inverse_transform(batch,model))==size(a)
+            @test all(isfinite,centers(model))
+        end
+    end
+    data = repeat(x,32,1)
+    auto = CodecWorkspace(backend,m;max_device_bytes=1024)
+    @test first(transform!(auto,data))==first(transform(m,data))
+    @test execution_path(auto)==:cpu && isempty(auto.routes)
+    forced = CodecWorkspace(backend,m;execution=:gpu,max_device_bytes=1024)
+    @test_throws ArgumentError reconstruct!(similar(data),forced,data)
+    @test_throws ArgumentError CodecWorkspace(backend,m;max_device_bytes=-1)
+    ws = CodecWorkspace(backend,m;execution=:gpu)
+    @test reconstruct!(similar(x),ws,x)≈inverse_transform(first(transform(m,x;exact_lengths=true)),m)
+    @test isempty(ws.device.host)
+    auto = CodecWorkspace(backend,m)
+    dense = [isodd(i) ? -1. : 1. for j in 1:128,i in 1:259]
+    for input in (dense,zeros(size(dense)),dense)
+        @test first(transform!(auto,input)).rows==first(transform(m,input)).rows
+    end
+    @test length(auto.routes)==2
+    long = reshape(repeat(vec(x),9),1,:)
+    batch = first(transform(m,long;exact_lengths=true))
+    @test inverse_transform!(similar(long),auto,batch)≈inverse_transform(batch,m)
+    @test length(auto.routes)==3
+end
+
 function pipeline_tests(backend)
     x = [sin(i/3+j)+.01cos(i*j) for j in 1:7,i in 1:257]
     for alg in (JABBA,QABBA,XABBA), search in (:indexed,:scan)
@@ -174,6 +223,7 @@ end
 function check_backend(backend)
     pipeline_tests(backend)
     training_tests(backend)
+    adaptive_tests(backend)
     @test !isnothing(Base.get_extension(ABBAj,:ABBAjKernelExt))
     x = [sin(i/3+j)+.01cos(i*j) for j in 1:4,i in 1:257]
     for alg in (JABBA,QABBA,XABBA)

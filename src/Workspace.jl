@@ -1,6 +1,6 @@
 """
     CodecWorkspace(model_or_prepared_encoder)
-    CodecWorkspace(backend, model; execution=:auto, search=:auto, scan=:auto)
+    CodecWorkspace(backend, model; execution=:auto, search=:auto, scan=:auto, max_device_bytes=typemax(Int))
 
 Use a read-only encoder snapshot and reusable inference buffers. Use one workspace per concurrent caller. With KernelAbstractions, choose `:cpu`, `:gpu`, or `:auto` to time both paths once per eligible workload and cache the winner. For exact durations, `scan=:parallel` computes segment offsets in groups and `scan=:serial` preserves the original summation order.
 """
@@ -10,16 +10,17 @@ mutable struct CodecWorkspace{E,B,D}
     device::D
     policy::Symbol
     last::Symbol
-    routes::Dict{Tuple{Symbol,Int,Int,Int,Bool},Symbol}
+    routes::Dict{Tuple{Symbol,Int,Int,Int,Bool,UInt8},Symbol}
     rows::Vector{Vector{Char}}
     widths::Vector{Vector{Int}}
     starts::Vector{Float64}
+    plan::Vector{UInt16}
 end
 
 function workspace(enc,device,policy)
     policy in (:cpu,:gpu,:auto) || throw(ArgumentError("expected :cpu, :gpu or :auto"))
     return CodecWorkspace(enc,unpack(enc.model.parameters),device,policy,:none,
-        Dict{Tuple{Symbol,Int,Int,Int,Bool},Symbol}(),Vector{Char}[],Vector{Int}[],Float64[])
+        Dict{Tuple{Symbol,Int,Int,Int,Bool,UInt8},Symbol}(),Vector{Char}[],Vector{Int}[],Float64[],UInt16[])
 end
 CodecWorkspace(m::Fitted) = workspace(prepare_encoder(m),nothing,:cpu)
 CodecWorkspace(enc::PreparedEncoder) = workspace(enc,nothing,:cpu)
@@ -62,23 +63,23 @@ function encode_into!(ws,series,shape,jobs,exact,cfg::JointConfig{M}) where M
     foreach_job(length(series),jobs) do i
         raw = series[i]
         if length(shape)==1 || (raw isa AbstractVector{Float64} && firstindex(raw)==1 && all(isfinite,raw))
-            encode_row!(ws,raw,i,cfg,limit,exact)
+            encode_row!(ws,raw,i,cfg,limit,exact,length(series)==1 ? jobs : 1)
         else
-            encode_row!(ws,fillna(raw,cfg.fillm),i,cfg,limit,exact)
+            encode_row!(ws,fillna(raw,cfg.fillm),i,cfg,limit,exact,length(series)==1 ? jobs : 1)
         end
     end
     return batch
 end
 
-function encode_row!(ws,row,i,cfg::JointConfig{M},limit,exact) where M
+function encode_row!(ws,row,i,cfg::JointConfig{M},limit,exact,jobs) where M
     ws.starts[i] = first(row)
     chars = ws.rows[i]
     widths = exact ? ws.widths[i] : nothing
     alphabet,index = ws.encoder.chars,ws.encoder.index
+    plan = Compress.plan_row(row,cfg.tol,limit,jobs,ws.plan)
     a = 1
     while a < length(row)
-        width,inc,err = Compress.next_segment(row,a,length(row),cfg.tol,limit)
-        isfinite(inc) && isfinite(err) || throw(ArgumentError("segment overflow"))
+        width,inc = Compress.row_segment(plan,row,a,cfg.tol,limit)
         a += width
         id = nearest_id(Float64(width),M == :endpoint ? row[a] : inc,index)
         push!(chars,alphabet[id])
@@ -164,30 +165,61 @@ function device_roundtrip! end
 
 function trial(f)
     f() # compile and allocate outside the timed region
-    return min(@elapsed(f()),@elapsed(f()),@elapsed(f()))
+    a,b,c = @elapsed(f()),@elapsed(f()),@elapsed(f())
+    return max(min(a,b),min(max(a,b),c)) # median
 end
 
 same_output(a::EncodedBatch,b::EncodedBatch) =
     a.rows == b.rows && a.starts == b.starts && a.durations == b.durations
-same_output(a,b) = isapprox(a,b;atol=1e-10,rtol=1e-11)
+same_output(a,b) = all(i->isapprox(a[i],b[i];atol=1e-10,rtol=1e-11),eachindex(a,b))
 
-function dispatch!(cpu::C,gpu::G,ws,x,op,jobs,exact) where {C,G}
+function fits_device end
+
+# At equal shape, sparse and dense batches have different interpolation
+# and lookup costs. Use up to 64 midpoint tests without scanning a second row.
+function workload(x,cfg,batch)
+    if !isnothing(batch)
+        fraction = sum(length,batch)/length(x)
+    elseif cfg.max_len==1 || size(x,2)<3
+        fraction = 1.0
+    else
+        rows,width = size(x)
+        hits = 0
+        for k in 0:63
+            i = 1+(k*17)%rows
+            j = 1+fld(k*(width-2),64)
+            @inbounds hits += abs2((x[i,j]+x[i,j+2])*0.5-x[i,j+1])>cfg.tol+eps()
+        end
+        fraction = hits/64
+    end
+    return UInt8(fraction<=1/64 ? 0 : fraction<=1/4 ? 1 : 2)
+end
+
+function dispatch!(cpu::C,gpu::G,ws,x,op,jobs,exact,batch=nothing) where {C,G}
     choice = ws.policy
     if choice !== :cpu
         eligible = x isa Matrix{Float64} && size(x,1)>0 && 2 <= size(x,2) <= typemax(Int32)
         if choice === :gpu
             eligible || throw(ArgumentError("device inference requires a dense Float64 matrix"))
-        elseif !eligible || size(x,1) < 128 || length(x) < 32768 ||
-               (op !== :decode && !all(isfinite,x))
+            fits_device(ws.device,x,op,exact) || throw(ArgumentError("device workspace budget exceeded"))
+        elseif !eligible || length(x)<32768 || !fits_device(ws.device,x,op,exact) ||
+               (size(x,1)<128 && !(op===:decode && exact && size(x,2)>=4096) &&
+                !(size(x,1)>=8 && length(x)>=131072))
             choice = :cpu
         else
-            key = (op,size(x,1),size(x,2),jobs,exact)
+            bucket = workload(x,ws.encoder.model.options,batch)
+            key = (op,size(x,1),size(x,2),min(jobs,Threads.nthreads()),exact,bucket)
             choice = get(ws.routes,key,:auto)
-            if choice === :auto
-                t1 = trial(cpu)
-                reference = deepcopy(cpu())
-                t2 = trial(gpu)
-                choice = t2 < 0.95t1 && same_output(reference,gpu()) ? :gpu : :cpu
+            if choice!==:cpu && op!==:decode && !all(isfinite,x)
+                choice = :cpu
+            elseif choice===:auto
+                t1,t2 = trial(cpu),trial(gpu)
+                choice = :cpu
+                if t2<0.95t1
+                    reference = deepcopy(cpu())
+                    same_output(reference,gpu()) && (choice = :gpu)
+                end
+                length(ws.routes)>=64 && delete!(ws.routes,first(keys(ws.routes)))
                 ws.routes[key] = choice
             end
         end
@@ -219,7 +251,7 @@ function inverse_transform!(dest::AbstractArray{Float64},ws::CodecWorkspace,b::E
     validate_output(dest,b,ws.encoder.model.options)
     cpu() = cpu_decode!(dest,ws,b,jobs)
     gpu() = device_decode!(ws.device,dest,ws,b)
-    return dispatch!(cpu,gpu,ws,dest,:decode,jobs,!isnothing(b.durations))
+    return dispatch!(cpu,gpu,ws,dest,:decode,jobs,!isnothing(b.durations),b)
 end
 
 """

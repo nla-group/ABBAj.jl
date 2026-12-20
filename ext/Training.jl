@@ -72,6 +72,9 @@ end
             mean += delta*(k/(n+k))
             n += k
         end
+        if length(scale)>2
+            scale[col+2] = mean
+        end
         scale[col] = (col==1 ? weight : 1.0)/(m2==0.0 ? 1.0 : sqrt(m2/n))
     end
 end
@@ -117,7 +120,7 @@ end
     end
 end
 
-@kernel function update_centers!(centers,@Const(sums))
+@kernel function update_centers!(centers,@Const(sums),shift,@Const(metric),check)
     j = @index(Global,Linear)
     @inbounds begin
         a,b,n = 0.0,0.0,0.0
@@ -125,6 +128,10 @@ end
             a += sums[i,1,j]
             b += sums[i,2,j]
             n += sums[i,3,j]
+        end
+        if check
+            shift[j] = n==0 ? 0.0 : abs2((a/n-centers[j,1])*metric[1])+
+                                     abs2((b/n-centers[j,2])*metric[2])
         end
         if n>0
             centers[j,1] = a/n
@@ -255,10 +262,10 @@ function initialize!(backend,centers,p,scale,cfg,seeding,rng)
 end
 
 
-function training_scale(backend,p,weight)
+function training_scale(backend,p,weight,pca=false)
     groups = min(size(p,1),128)
     stats = allocate(backend,Float64,(groups,3,2))
-    scale = allocate(backend,Float64,(2,))
+    scale = allocate(backend,Float64,(pca ? 6 : 2,))
     moments!(backend,128)(stats,p;ndrange=2groups)
     scales!(backend,2)(scale,stats,weight;ndrange=2)
     return scale
@@ -273,7 +280,7 @@ function finish_model(cfg,coords,labels,alpha)
     return isnothing(labels) ? nothing : chars[labels],Fitted(cfg,params,alpha)
 end
 
-function lloyd(backend,cfg,p,want_batch,seeding,refine)
+function lloyd(backend,cfg,p,want_batch,seeding,refine,tolerance,stats)
     n = size(p,1)
     k = min(cfg.k,n)
     m = cfg.init===:sampled ? max(k,floor(Int,n*cfg.r)) : n
@@ -283,23 +290,35 @@ function lloyd(backend,cfg,p,want_batch,seeding,refine)
     lanes = min(n,clamp(cld(n,128),128,1024),max(1,262144÷k))
     centers = allocate(backend,Float64,(k,3))
     sums = allocate(backend,Float64,(lanes,3,k))
-    labels = allocate(backend,Int,(n,))
+    labels = allocate(backend,k<=typemax(Int32) ? Int32 : Int,(n,))
+    shift = allocate(backend,Float64,(k,))
+    host = Vector{Float64}(undef,k)
     initialize!(backend,centers,sample,scale,cfg,seeding,rng)
-    function step(points,metric)
+    function step(points,metric,check)
         assign_clusters!(backend,128)(labels,points,centers,metric;ndrange=size(points,1))
         cluster_sums!(backend,128)(sums,points,labels;ndrange=lanes)
-        update_centers!(backend,64)(centers,sums;ndrange=k)
+        update_centers!(backend,64)(centers,sums,shift,metric,check;ndrange=k)
     end
-    for _ in 1:cfg.max_iter
-        step(sample,scale)
-    end
-    # Full assignments are required even when only a subset trained the model.
-    m<n && step(p,scale)
-    if refine>0
-        physical = upload(backend,[1.0,1.0])
-        for _ in 1:refine
-            step(p,physical)
+    # Amortize synchronization over four Lloyd updates. The scaled and
+    # physical stages use separate stopping tests in their own coordinates.
+    function iterate_centers(points,metric,limit)
+        for i in 1:limit
+            check = !isnothing(tolerance) && i%4==0 && i<limit
+            step(points,metric,check)
+            if check
+                synchronize(backend)
+                copyto!(host,shift)
+                synchronize(backend)
+                maximum(host)<=tolerance^2 && return i
+            end
         end
+        return limit
+    end
+    iterations = iterate_centers(sample,scale,cfg.max_iter)
+    m<n && step(p,scale,false)
+    updates = refine==0 ? 0 : iterate_centers(p,upload(backend,[1.0,1.0]),refine)
+    if !isnothing(stats)
+        stats[] = (;iterations,updates,sampled=m,segments=n)
     end
     synchronize(backend)
     result = Array(centers)
@@ -330,15 +349,20 @@ function host_widths(backend,p)
     return Array(widths)
 end
 
-function device_fit(backend,cfg,x,want_batch,jobs,exact,seeding,refine)
+function device_fit(backend,cfg,x,want_batch,n_jobs,exact,seeding,refine,convergence_tol,stats)
+    ABBAj.workers(n_jobs)
     seeding in (:kmeanspp,:random) || throw(ArgumentError("unknown seeding method"))
+    if refine===:auto
+        refine = size(x,2)>=1024 || cfg isa ABBAj.JointConfig{:endpoint} ? 5 : 2
+    end
+    tolerance = isnothing(convergence_tol) ? nothing :
+        ABBAj.Compress.nonnegative(convergence_tol,"convergence_tol")
+    isnothing(stats) || stats isa Ref || throw(ArgumentError("stats must be a Ref"))
+    !isnothing(stats) && cfg.init===:agg && throw(ArgumentError("stats requires K-means"))
     refine isa Int && refine>=0 || throw(ArgumentError("refine must be a nonnegative Int"))
     p,counts = training_features(backend,cfg,x)
     symbols,m = if cfg.init!==:agg
-        lloyd(backend,cfg,p,want_batch,seeding,refine)
-    elseif cfg.sorting=="pca"
-        # Preserve the reference SVD basis for tied principal directions.
-        ABBAj.train(cfg,Array(p),length(x),jobs,nothing)
+        lloyd(backend,cfg,p,want_batch,seeding,refine,tolerance,stats)
     else
         device_aggregate(backend,cfg,p,length(x),want_batch)
     end
@@ -350,11 +374,12 @@ function device_fit(backend,cfg,x,want_batch,jobs,exact,seeding,refine)
 end
 
 function ABBAj.fit(backend::Backend,cfg::ABBAj.JointConfig,x::Matrix{Float64};
-                   n_jobs=1,seeding=:kmeanspp,refine=2)
-    return device_fit(backend,cfg,x,false,ABBAj.workers(n_jobs),false,seeding,refine)
+                   n_jobs=1,seeding=:kmeanspp,refine=:auto,convergence_tol=1e-6,stats=nothing)
+    return device_fit(backend,cfg,x,false,n_jobs,false,seeding,refine,convergence_tol,stats)
 end
 
 function ABBAj.fit_transform(backend::Backend,cfg::ABBAj.JointConfig,x::Matrix{Float64};
-                             n_jobs=1,exact_lengths::Bool=false,seeding=:kmeanspp,refine=2)
-    return device_fit(backend,cfg,x,true,ABBAj.workers(n_jobs),exact_lengths,seeding,refine)
+                             n_jobs=1,exact_lengths::Bool=false,seeding=:kmeanspp,refine=:auto,
+                             convergence_tol=1e-6,stats=nothing)
+    return device_fit(backend,cfg,x,true,n_jobs,exact_lengths,seeding,refine,convergence_tol,stats)
 end
