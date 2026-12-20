@@ -14,8 +14,8 @@
 - Radius aggregation with five sorting modes, custom alphabets, missing-value policies and partitioned compression.
 - Shared codebooks for JABBA, QABBA and XABBA, sampled k-means, custom clustering callbacks and the fastQABBA and fastXABBA presets.
 - Threaded aggregation for independent duration groups, prepared search indexes and reusable buffers for `transform!`, `inverse_transform!` and `reconstruct!`.
-- Optional KernelAbstractions support for device segmentation, K-means training, nearest-center search, parallel prefix scans and CPU/GPU selection.
-- Exact segment durations, ABJ1 archives, ABJ2 bit packing, ABJ3 Huffman coding with multi-symbol decoding, blockwise ABS1 streams and continuous ABS2 streams.
+- Optional KernelAbstractions support for device segmentation, radius aggregation, full and sampled K-means with distance-weighted initialization, nearest-center search, parallel prefix scans and CPU/GPU selection.
+- Exact segment durations, ABJ1 archives, ABJ2 bit packing, ABJ3 Huffman coding with multi-symbol decoding, blockwise ABS1 streams and continuous ABS2 streams with ordered parallel compression and configurable input limits.
 - JSON codebook exchange, Beef dataset loading, FAISS adapters and conversion of trusted single-series pickles.
 - A Pkg test workspace, offline reference fixtures, Aqua checks and executable documentation.
 

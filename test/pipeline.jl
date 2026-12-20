@@ -198,7 +198,42 @@ end
         @test_throws ArgumentError compress_stream(IOBuffer(),m,bad;continuous=true)
     end
     @test_throws ArgumentError compress_stream(IOBuffer(),m,x;continuous=true,exact_lengths=false)
-    @test_throws ArgumentError compress_stream(IOBuffer(),m,x;continuous=true,n_jobs=2)
+    @test_throws ArgumentError compress_stream(IOBuffer(),m,x;continuous=true,n_jobs=0)
+    @test_throws ArgumentError compress_stream(IOBuffer(),m,x;continuous=true,max_pending=1)
+    @test_throws ArgumentError compress_stream(IOBuffer(),m,x;max_pending=8)
+end
+
+@testset "ordered continuous workers and memory limits" begin
+    rng = Random.Xoshiro(197)
+    x = [randn(rng,1024);collect(1.:300.);randn(rng,135)]
+    for alg in (JABBA,QABBA,XABBA), entropy in (:none,:huffman,:auto)
+        ws = CodecWorkspace(fit(alg(tol=.01,alpha=.12,max_len=17),x))
+        function encode(jobs,step,limit)
+            io = IOBuffer()
+            n = compress_stream(io,ws,Iterators.partition(x,11);continuous=true,
+                                entropy,block_size=step,n_jobs=jobs,max_pending=limit)
+            @test position(io)==n
+            take!(io)
+        end
+        for step in (1,37,65536)
+            ref = encode(1,step,typemax(Int))
+            for jobs in (2,4,-1)
+                @test encode(jobs,step,18)==ref
+            end
+        end
+        # Exceptions in the producer must join outstanding workers.
+        @test_throws ArgumentError compress_stream(IOBuffer(),ws,[x[1:200];NaN];
+            continuous=true,block_size=16,n_jobs=4)
+        @test encode(4,29,18)==encode(1,29,18)
+    end
+    m = fit(JABBA(tol=0.),x)
+    for n in (8,16,32)
+        @test_throws ArgumentError compress_stream(IOBuffer(),m,1.:n+1;continuous=true,
+            max_pending=n,block_size=4,n_jobs=4)
+        io = IOBuffer()
+        compress_stream(io,m,1.:n;continuous=true,max_pending=n,block_size=4,n_jobs=4)
+        @test decompress_stream(identity,seekstart(io))==1
+    end
 end
 
 @testset "Huffman refill and final bits" begin

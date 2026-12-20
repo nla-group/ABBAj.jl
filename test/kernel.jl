@@ -17,6 +17,7 @@ function training_tests(backend)
             else
                 @test 1 <= size(centers(m),1) <= cfg.k
                 if alg===JABBA
+                    b,m = fit_transform(backend,cfg,x;seeding=:random,refine=0)
                     labels = [m.parameters.hashmap[c] for c in Iterators.flatten(b.rows)]
                     @test centers(m) ≈ ABBAj.Digitization.encode(p,labels,0)[2].centers
                     # Independently replay seeded Lloyd updates on the CPU.
@@ -44,7 +45,61 @@ function training_tests(backend)
     @test centers(fit(backend,cfg,tiny)) == [1. 1.]
     @test isnothing(first(fit_transform(backend,cfg,tiny)).durations)
     sampled = fastABBA(k=3,max_iter=3)
-    @test centers(fit(backend,sampled,x)) ≈ centers(fit(sampled,x))
+    @test size(centers(fit(backend,sampled,x))) == (3,2)
+    for alg in (JABBA,QABBA,XABBA), ratio in (.01,.25,1.)
+        conf = alg(init=:sampled,r=ratio,k=4,max_iter=3)
+        b,m = fit_transform(backend,conf,x;exact_lengths=true)
+        @test centers(m) ≈ centers(fit(backend,conf,x))
+        @test b.durations==first(transform(m,x;exact_lengths=true)).durations
+        @test all(isfinite,inverse_transform(b,m))
+        if ratio==1
+            full = alg(init=:kmeans,k=4,max_iter=3)
+            @test centers(m) ≈ centers(fit(backend,full,x))
+        end
+    end
+    @test_throws ArgumentError fit(backend,cfg,x;refine=-1)
+    @test_throws ArgumentError fit(backend,cfg,x;seeding=:invalid)
+    # Non-power-of-two inputs must sample without replacement.
+    ext = Base.get_extension(ABBAj,:ABBAjKernelExt)
+    for n in (2,3,5,64,127,2049)
+        mask = nextpow(2,n)-1
+        indices = [ext.sample_index(i,n,mask,11,9,max(1,ndigits(mask,base=2)÷2)) for i in 1:n]
+        @test sort(indices)==1:n
+    end
+    for mode in ("norm","lexi","2-norm","1-norm","pca"), scl in (0.,1.)
+        for radius in (.0,.15,1.1)
+            conf = JABBA(tol=.001,alpha=radius,sorting=mode,scl=scl)
+            b,m = fit_transform(backend,conf,x)
+            ref,model = fit_transform(conf,x)
+            @test b.rows==ref.rows
+            @test centers(m)==centers(model)
+        end
+    end
+    # Opposite signs share at most one seed in each independent width.
+    alternating = [sin(j/9+i)*(-1)^j for i in 1:4, j in 1:1031]
+    for ordering in ("norm","lexi")
+        conf = JABBA(max_len=1,alpha=.45,sorting=ordering)
+        b,m = fit_transform(backend,conf,alternating)
+        ref,model = fit_transform(conf,alternating)
+        @test b.rows==ref.rows && centers(m)==centers(model)
+    end
+    # A Lloyd step in physical units cannot increase nearest-center loss
+    # on the training features of an unquantized model.
+    for init in (:kmeans,:sampled)
+        conf = JABBA(;init,tol=.001,k=8,r=.2)
+        p = first(ABBAj.prepare(conf,x,1))
+        loss(c) = sum(minimum(abs2(a-u)+abs2(b-v) for (u,v) in eachrow(c))
+                      for (a,b) in eachrow(p))
+        baseline = fit(backend,conf,x;refine=0)
+        adjusted = fit(backend,conf,x)
+        @test loss(centers(adjusted))<=loss(centers(baseline))+1e-10
+    end
+    for conf in (JABBA(tol=.001),XABBA(alpha=.01),JABBA(max_len=1,alpha=0.))
+        data = [0. 1. 0. 1. 0.; 0. -1. 0. -1. 0.; 2. 2. 2. 2. 2.]
+        b,m = fit_transform(backend,conf,data)
+        ref,model = fit_transform(conf,data)
+        @test m.alpha==model.alpha && centers(m)==centers(model) && b.rows==ref.rows
+    end
 end
 
 function pipeline_tests(backend)

@@ -108,7 +108,7 @@ end
             sums[i,2,j] = 0.0
             sums[i,3,j] = 0.0
         end
-        for t in i:size(sums,1):length(labels)
+        for t in i:size(sums,1):size(p,1)
             j = labels[t]
             sums[i,1,j] += p[t,1]
             sums[i,2,j] += p[t,2]
@@ -148,54 +148,213 @@ function seed_indices(cfg,n,k)
     return ids
 end
 
-function lloyd(backend,cfg,p,want_batch)
+# Cycle walking a permutation of the next power of two gives distinct
+# sample indices with no n-element permutation or host index transfer.
+@inline function sample_index(i,n,mask,a,b,shift)
+    t = i-1
+    while true
+        t = (a*t+b) & mask
+        t = xor(t,t>>shift)
+        t = (t*0x5bd1e995) & mask
+        t = xor(t,t>>shift)
+        t < n && return Int(t)+1
+    end
+end
+
+@kernel function sample_features!(sample,@Const(p),mask,a,b,shift)
+    i = @index(Global,Linear)
+    j = sample_index(i,size(p,1),mask,a,b,shift)
+    @inbounds begin
+        sample[i,1] = p[j,1]
+        sample[i,2] = p[j,2]
+    end
+end
+
+function subsample(backend,p,m,rng)
     n = size(p,1)
-    k = min(cfg.k,n)
-    lanes = min(n,clamp(cld(n,128),128,1024),max(1,262144÷k))
-    groups = min(n,128)
+    m == n && return p
+    sample = allocate(backend,Float64,(m,2))
+    mask = nextpow(2,n)-1
+    a,b = rand(rng,1:2:mask),rand(rng,0:mask)
+    shift = max(1,ndigits(mask,base=2)÷2)
+    sample_features!(backend,128)(sample,p,mask,a,b,shift;ndrange=m)
+    return sample
+end
+
+# One workgroup performs D² sampling. Each lane owns a strided subset of
+# distances. Select a lane by its total weight, then a point within the lane.
+@kernel function plusplus!(centers,dist,@Const(p),@Const(scale),@Const(draws),first)
+    lane = @index(Local,Linear)
+    weights = @localmem Float64 (128,)
+    pick = @localmem Int (1,)
+    residual = @localmem Float64 (1,)
+    anchor = @localmem Float64 (2,)
+    if lane==1
+        anchor[1] = p[first,1]
+        anchor[2] = p[first,2]
+    end
+    for j in 1:size(centers,1)
+        @synchronize
+        x,y = anchor[1],anchor[2]
+        if lane==1
+            centers[j,1] = x
+            centers[j,2] = y
+        end
+        total = 0.0
+        @inbounds for i in lane:128:length(dist)
+            d = abs2((p[i,1]-x)*scale[1])+abs2((p[i,2]-y)*scale[2])
+            v = j==1 ? d : min(d,dist[i])
+            dist[i] = v
+            total += v
+        end
+        weights[lane] = total
+        @synchronize
+        if lane==1
+            mass = 0.0
+            for i in 1:128
+                mass += weights[i]
+            end
+            mark = draws[j]*mass
+            pick[1] = 0
+            for i in 1:128
+                if mark < weights[i]
+                    pick[1] = i
+                    residual[1] = mark
+                    break
+                end
+                mark -= weights[i]
+            end
+        end
+        @synchronize
+        if lane==pick[1]
+            mark = residual[1]
+            for i in lane:128:length(dist)
+                if mark < dist[i]
+                    anchor[1] = p[i,1]
+                    anchor[2] = p[i,2]
+                    break
+                end
+                mark -= dist[i]
+            end
+        end
+    end
+end
+
+function initialize!(backend,centers,p,scale,cfg,seeding,rng)
+    n,k = size(p,1),size(centers,1)
+    if seeding===:random
+        seeds = upload(backend,seed_indices(cfg,n,k))
+        seed_centers!(backend,128)(centers,p,seeds;ndrange=k)
+    else
+        m = min(n,max(2048,16k))
+        pool = subsample(backend,p,m,rng)
+        dist = allocate(backend,Float64,(m,))
+        draws = upload(backend,rand(rng,k))
+        plusplus!(backend,128)(centers,dist,pool,scale,draws,rand(rng,1:m);ndrange=128)
+    end
+end
+
+
+function training_scale(backend,p,weight)
+    groups = min(size(p,1),128)
     stats = allocate(backend,Float64,(groups,3,2))
     scale = allocate(backend,Float64,(2,))
+    moments!(backend,128)(stats,p;ndrange=2groups)
+    scales!(backend,2)(scale,stats,weight;ndrange=2)
+    return scale
+end
+
+function finish_model(cfg,coords,labels,alpha)
+    all(isfinite,coords) || throw(ArgumentError("training overflow"))
+    chars = ABBAj.Digitization.alphabet(size(coords,1),cfg.alphabet)
+    book = Model(coords,Dict(c=>i for (i,c) in enumerate(chars)))
+    params = cfg isa ABBAj.JointConfig{:joint} ? book :
+        ABBAj.pack_book(book,cfg.bits_for_len,cfg.bits_for_inc)
+    return isnothing(labels) ? nothing : chars[labels],Fitted(cfg,params,alpha)
+end
+
+function lloyd(backend,cfg,p,want_batch,seeding,refine)
+    n = size(p,1)
+    k = min(cfg.k,n)
+    m = cfg.init===:sampled ? max(k,floor(Int,n*cfg.r)) : n
+    rng = ABBAj.Xoshiro(cfg.random_state)
+    sample = subsample(backend,p,m,rng)
+    scale = training_scale(backend,p,cfg.scl)
+    lanes = min(n,clamp(cld(n,128),128,1024),max(1,262144÷k))
     centers = allocate(backend,Float64,(k,3))
     sums = allocate(backend,Float64,(lanes,3,k))
     labels = allocate(backend,Int,(n,))
-    seeds = upload(backend,seed_indices(cfg,n,k))
-    moments!(backend,128)(stats,p;ndrange=2groups)
-    scales!(backend,2)(scale,stats,cfg.scl;ndrange=2)
-    seed_centers!(backend,128)(centers,p,seeds;ndrange=k)
-    for _ in 1:cfg.max_iter
-        assign_clusters!(backend,128)(labels,p,centers,scale;ndrange=n)
-        cluster_sums!(backend,128)(sums,p,labels;ndrange=lanes)
+    initialize!(backend,centers,sample,scale,cfg,seeding,rng)
+    function step(points,metric)
+        assign_clusters!(backend,128)(labels,points,centers,metric;ndrange=size(points,1))
+        cluster_sums!(backend,128)(sums,points,labels;ndrange=lanes)
         update_centers!(backend,64)(centers,sums;ndrange=k)
+    end
+    for _ in 1:cfg.max_iter
+        step(sample,scale)
+    end
+    # Full assignments are required even when only a subset trained the model.
+    m<n && step(p,scale)
+    if refine>0
+        physical = upload(backend,[1.0,1.0])
+        for _ in 1:refine
+            step(p,physical)
+        end
     end
     synchronize(backend)
     result = Array(centers)
     all(isfinite,result) && all(isfinite,Array(scale)) || throw(ArgumentError("training overflow"))
     used = result[:,3].>0
-    chars = ABBAj.Digitization.alphabet(count(used),cfg.alphabet)
-    book = Model(result[used,1:2],Dict(c=>i for (i,c) in enumerate(chars)))
-    params = cfg isa ABBAj.JointConfig{:joint} ? book :
-        ABBAj.pack_book(book,cfg.bits_for_len,cfg.bits_for_inc)
-    symbols = want_batch ? chars[cumsum(used)[Array(labels)]] : nothing
-    return symbols,Fitted(cfg,params,nothing)
+    ids = want_batch ? Array(labels) : nothing
+    if want_batch
+        rank = cumsum(used)
+        map!(i->rank[i],ids,ids)
+    end
+    return finish_model(cfg,result[used,1:2],ids,nothing)
 end
 
-function device_fit(backend,cfg,x,want_batch,jobs,exact)
+include("Aggregation.jl")
+
+# Segment widths are bounded by the Int32 input-column limit. Avoid copying
+# both Float64 features back for a batch that only needs exact durations.
+@kernel function copy_widths!(widths,@Const(p))
+    i = @index(Global,Linear)
+    @inbounds widths[i] = unsafe_trunc(Int32,p[i,1])
+end
+
+function host_widths(backend,p)
+    n = size(p,1)
+    widths = allocate(backend,Int32,(n,))
+    copy_widths!(backend,128)(widths,p;ndrange=n)
+    synchronize(backend)
+    return Array(widths)
+end
+
+function device_fit(backend,cfg,x,want_batch,jobs,exact,seeding,refine)
+    seeding in (:kmeanspp,:random) || throw(ArgumentError("unknown seeding method"))
+    refine isa Int && refine>=0 || throw(ArgumentError("refine must be a nonnegative Int"))
     p,counts = training_features(backend,cfg,x)
-    host = cfg.init == :kmeans ? nothing : Array(p)
-    symbols,m = isnothing(host) ? lloyd(backend,cfg,p,want_batch) :
-        ABBAj.train(cfg,host,length(x),jobs,nothing)
+    symbols,m = if cfg.init!==:agg
+        lloyd(backend,cfg,p,want_batch,seeding,refine)
+    elseif cfg.sorting=="pca"
+        # Preserve the reference SVD basis for tied principal directions.
+        ABBAj.train(cfg,Array(p),length(x),jobs,nothing)
+    else
+        device_aggregate(backend,cfg,p,length(x),want_batch)
+    end
     want_batch || return m
-    pieces = exact && isnothing(host) ? Array(p) : host
+    pieces = exact ? host_widths(backend,p) : nothing
     rows = Vector{Vector{Char}}(undef,length(counts))
     b = ABBAj.assemble_batch(rows,symbols,pieces,counts,x[:,1],size(x),cfg.last_dim,exact)
     return b,m
 end
 
-function ABBAj.fit(backend::Backend,cfg::ABBAj.JointConfig,x::Matrix{Float64};n_jobs=1)
-    return device_fit(backend,cfg,x,false,ABBAj.workers(n_jobs),false)
+function ABBAj.fit(backend::Backend,cfg::ABBAj.JointConfig,x::Matrix{Float64};
+                   n_jobs=1,seeding=:kmeanspp,refine=2)
+    return device_fit(backend,cfg,x,false,ABBAj.workers(n_jobs),false,seeding,refine)
 end
 
 function ABBAj.fit_transform(backend::Backend,cfg::ABBAj.JointConfig,x::Matrix{Float64};
-                             n_jobs=1,exact_lengths::Bool=false)
-    return device_fit(backend,cfg,x,true,ABBAj.workers(n_jobs),exact_lengths)
+                             n_jobs=1,exact_lengths::Bool=false,seeding=:kmeanspp,refine=2)
+    return device_fit(backend,cfg,x,true,ABBAj.workers(n_jobs),exact_lengths,seeding,refine)
 end

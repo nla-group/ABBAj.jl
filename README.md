@@ -51,7 +51,7 @@ stored, restored = load_archive(seekstart(io))
 @assert inverse_transform(stored, restored) == dest
 ```
 
-[Binary archives](docs/src/archives.md) contain both the model and the encoded batch. Use `compress_stream(...; continuous=true)` to preserve segments across input blocks. The [device and streaming guide](docs/src/pipeline.md) covers GPU K-means, parallel reconstruction and bounded streaming. [Codebook exchange](docs/src/quantization.md) describes the JSON schemas. The [Python adapters](interop/README.md) support FAISS clustering and conversion of trusted single-series pickles.
+[Binary archives](docs/src/archives.md) contain both the model and the encoded batch. Use `compress_stream(io,model,source;continuous=true,n_jobs=4)` to preserve segments across input blocks while encoding frames in parallel. The [device and streaming guide](docs/src/pipeline.md) covers device aggregation, sampled K-means, parallel reconstruction and streaming memory limits. [Codebook exchange](docs/src/quantization.md) describes the JSON schemas. The [Python adapters](interop/README.md) support FAISS clustering and conversion of trusted single-series pickles.
 
 ## Tests and benchmarks
 

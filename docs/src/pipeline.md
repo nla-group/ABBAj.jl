@@ -52,13 +52,25 @@ Use `CodecWorkspace(backend,m;execution=:gpu,scan=:serial)` for sequential summa
 
 ```julia
 cfg = XABBA(init=:kmeans,k=16,max_iter=10,random_state=42)
-model = fit(backend,cfg,train)
+model = fit(backend,cfg,train;seeding=:kmeanspp,refine=2)
 batch,model = fit_transform(backend,cfg,train;exact_lengths=true)
+sampled = fit(backend,fastABBA(k=16,r=.2),train)
+groups = fit(backend,JABBA(alpha=.1,sorting="norm"),train)
 ```
 
-Pass a finite `Matrix{Float64}` with one series per row and a backend supporting Float64. JABBA, QABBA and XABBA perform segmentation and feature extraction on the device. With `init=:kmeans`, the device computes scale factors, assigns segments and updates centers for `max_iter` Lloyd iterations. Each lane accumulates private sums and counts in a fixed order. Empty centers keep their coordinates during training and are omitted from the final model. The host computes row offsets, samples distinct starting indices with the configured seed, and builds the final alphabet and quantized codebook. Only `fit_transform` needs the training labels and it copies the features back for exact durations.
+Pass a finite `Matrix{Float64}` with one series per row and a Float64 backend. JABBA, QABBA and XABBA segment rows and extract features on the device. The host computes row offsets and builds the final alphabet and quantized codebook. `fit_transform` also retrieves training labels and, for `exact_lengths=true`, one Int32 duration per segment. Use the CPU overloads for custom clusterers, missing values or ragged rows.
 
-CPU K-means uses ParallelKMeans with different initialization and stopping rules. Compare held-out reconstruction error as well as elapsed time. With long series, small biases in JABBA or QABBA increments can accumulate across many segments. XABBA stores absolute endpoints. For small batches the cost of transfers and kernel launches can exceed CPU fitting time. The default `init=:agg` and `init=:sampled` transfer the segment features for CPU clustering using `n_jobs`. Use the CPU API for custom clusterers, missing values or ragged rows.
+#### Radius aggregation
+
+The default `init=:agg` sorts by a stable merge on the device. For `"norm"`, `"2-norm"` and `"lexi"`, separated widths can form groups independently. Each point finds the first successor outside its radius. A worker follows these links to select seeds and a parallel pass assigns the labels. The host orders the compact representatives for the alphabet. Overlapping widths and `"1-norm"` require an ordered device pass that can be slow on dense inputs. The `"pca"` option transfers features for CPU clustering with the reference SVD so tied directions keep their ordering. Device reductions can change the last bits of distances near a radius boundary.
+
+#### Full and sampled K-means
+
+`init=:kmeans` uses all segments. `init=:sampled` draws `min(n,max(k,floor(Int,n*r)))` of the `n` segments without replacement using a seeded permutation on the device. Both use full-data standard deviations. After `max_iter` Lloyd steps on a proper subset, a full assignment and center update give every segment a label. Empty centers keep their coordinates between iterations and are omitted if unused at the last update.
+
+The backend overloads accept two additional keywords for K-means. `seeding=:kmeanspp` selects initial centers with probability proportional to squared distance from the nearest selected center. The device samples from at most `max(2048,16k)` training points to bound initialization cost. `refine=2` adds two full Lloyd updates in the original units used by `transform`. This can reduce drift when increments accumulate along a long row. Set `refine=0` to preserve scaled assignments, especially if `scl=0` should exclude duration from every assignment. Use `seeding=:random,refine=0` to reproduce the earlier device K-means method. Neither keyword affects radius aggregation.
+
+CPU K-means uses ParallelKMeans with different initialization and stopping rules. Compare held-out reconstruction error as well as time. Smaller feature loss does not guarantee lower signal error after quantization. For small batches, transfer and launch costs can exceed CPU fitting time. The backend argument selects the training path explicitly. Workspace calibration only affects inference.
 
 ## Archive entropy coding
 
@@ -94,7 +106,7 @@ A vector splits into blocks of 65,536 samples by default. A final single sample 
 series = vec(x)
 source = Iterators.partition(series,37)
 io = IOBuffer()
-nbytes = compress_stream(io,m,source;continuous=true,block_size=128)
+nbytes = compress_stream(io,m,source;continuous=true,block_size=128,n_jobs=4,max_pending=4097)
 decoded = Float64[]
 frames = decompress_stream(block -> append!(decoded,block),seekstart(io))
 whole = first(transform(m,series;exact_lengths=true,n_jobs=1))
@@ -102,9 +114,17 @@ whole = first(transform(m,series;exact_lengths=true,n_jobs=1))
 (; frames,nbytes)
 ```
 
-Use `continuous=true` for a vector or an iterator of consecutive real vectors with no overlapping samples. This mode runs one CPU worker, requires finite samples and exact durations, and treats the input as one unpartitioned series. A source block may contain just one sample. The encoder keeps the unfinished segment and closes it only when the next candidate fails, the model reaches `max_len`, or the input ends. Changing the input chunks therefore leaves the encoded bytes unchanged for a fixed frame target.
+Use `continuous=true` for a vector or an iterator of consecutive real vectors with no overlapping samples. This CPU path requires finite samples and exact durations and treats the input as one unpartitioned series. A source block may contain just one sample. The encoder keeps the unfinished segment and closes it only when the next candidate fails, the model reaches `max_len`, or the input ends. Changing the input chunks therefore leaves the encoded bytes unchanged for a fixed frame target.
 
-Here `block_size` targets intervals per output frame and defaults to 65,536. A frame may grow to finish a segment. The encoder retains memory proportional to the target plus the longest unresolved segment. Set a finite `max_len` when fitting to bound memory and latency on straight stretches. Allow for the shared first sample in `max_samples`. For an unlimited straight segment the frame can span the entire input. ABS1 restarts from an observed value each block and can have lower accumulated error than continuous reconstruction.
+Here `block_size` targets intervals per output frame and defaults to 65,536. A frame may grow to finish a segment. Set a finite `max_len` when fitting to bound memory and latency on straight stretches. Allow for the shared first sample in `max_samples`. For an unlimited straight segment the frame can span the entire input. ABS1 restarts from an observed value each block and can have lower accumulated error than continuous reconstruction.
+
+### Parallel compression and memory limits
+
+The producer owns the source iterator, greedy segment decisions, endpoint accumulation and checksum chain. CPU tasks match segments against the shared read-only codebook, pack the frames and optionally apply Huffman coding. The producer writes completed frames in order. With the same model, frame target and entropy setting, worker count does not change the bytes. For one worker the encoder processes frames synchronously. Small frames can cost more to schedule than they save.
+
+* Set `n_jobs` to a positive count or `-1` for all Julia threads. With `d` effective workers, at most `2d-1` frame slots are live, including the one being filled. Each slot stores at most `block_size` segment widths, values and characters. Tasks can also hold packed and entropy-coded payloads. Reduce `block_size` or `n_jobs` to shrink this part of the working set.
+* `max_pending` limits raw samples retained for segment decisions, including the starting sample. The default has no explicit cap. For a finite `max_len`, allow at least `max_len+1` samples. With no segment length bound, a straight stretch can exhaust any finite buffer. In that case compression throws `ArgumentError` before changing the greedy segmentation. The limit counts samples, excluding iterator storage, vector spare capacity, encoded frames and IO buffers.
+* With `max_len=4096` and `block_size=65536`, a frame can contain up to 69,632 samples including the shared boundary. The reader's `max_samples` must allow this size.
 
 ### Stream integrity and memory
 

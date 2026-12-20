@@ -31,6 +31,7 @@ Norm ties and PCA directions can permute the alphabet. Compare per-symbol physic
 | `lookup.jl` | Index construction, device lookup, parallel aggregation and ABJ2 packing |
 | `inference.jl` | Buffer reuse, device calibration, round trips, entropy coding and streams |
 | `inference.jl` with `kernels` | CPU and device fitting, serial and parallel decoding, continuous series |
+| `inference.jl` with `clustering` or `streams` | Held-out error by training method, ordered frame writes at different worker counts |
 | `streamscale.jl` | Peak process memory with fixed block sizes and different stream lengths |
 
 GPU timing includes host work, transfers and synchronization. Julia allocation counters exclude device memory. The archive tests time serialization in memory and measure the resulting files on disk. For the original sampling clock, the error calculation extends short rows with their final value and truncates long rows. The changed-row count records how often this adjustment was necessary.

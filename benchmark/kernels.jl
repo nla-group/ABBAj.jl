@@ -15,7 +15,7 @@ function training(io,name,cfg,train,x,device,backend)
     @assert position(buf)==bytes
     meta = (name,size(train)...,sum(length,b),size(centers(model),1))
     for (op,f) in (("fit",train_model),("fit_transform",train_batch))
-        emit(f,io,meta,device,op;route="kmeans",bytes,ratio=sizeof(x)/bytes,rmse=sqrt(mean(abs2,x.-y)))
+        emit(f,io,meta,device,op;route=cfg.init,bytes,ratio=sizeof(x)/bytes,rmse=sqrt(mean(abs2,x.-y)))
     end
 end
 
@@ -82,6 +82,56 @@ function kernels(io,name,train,x,devices)
         scans(io,name,x,m,device,backend)
         if name=="large"
             scans(io,"vector",reshape(vec(permutedims(x)),1,:),m,device,backend)
+        end
+    end
+end
+
+
+function clustering(io,name,train,x,devices)
+    alg = name=="endpoints" ? XABBA : JABBA
+    k,iters = name=="endpoints" ? (64,10) : (16,5)
+    for init in (:agg,:sampled,:kmeans)
+        cfg = alg(;tol=.001,alpha=.1,init,k,max_iter=iters,r=.2,
+                  random_state=name=="endpoints" ? 42 : 2022)
+        training(io,name,cfg,train,x,"CPU",nothing)
+        for (device,activate) in devices
+            training(io,name,cfg,train,x,device,activate())
+        end
+        println(name," ",init)
+        flush(stdout)
+    end
+end
+
+
+function stream_workers(io,name,cfg,train,x,jobs,root)
+    m = fit(cfg,train)
+    ws = CodecWorkspace(m)
+    series = repeat(vec(permutedims(x)),4)
+    b = first(transform(m,series;exact_lengths=true))
+    ref = inverse_transform(b,m)
+    meta = (name,1,length(series),sum(length,b),size(centers(m),1))
+    for step in (4096,65536,262144)
+        baseline = UInt8[]
+        for j in jobs
+            function encode()
+                buf = IOBuffer()
+                source = Iterators.partition(series,16384)
+                compress_stream(buf,ws,source;continuous=true,block_size=step,n_jobs=j)
+                return take!(buf)
+            end
+            data = encode()
+            if j==1
+                baseline = data
+                path = joinpath(root,string(name,"_",step,".abs"))
+                write(path,data)
+                out = Float64[]
+                decompress_stream(v->append!(out,v),path)
+                @assert out==ref && filesize(path)==length(data)
+                emit(()->decompress_stream(identity,IOBuffer(data)),io,meta,"CPU","read";route=step)
+            end
+            @assert data==baseline
+            emit(encode,io,meta,"CPU","write$j";route=step,bytes=length(data),
+                 ratio=sizeof(series)/length(data),rmse=sqrt(mean(abs2,series.-ref)),maxdiff=0)
         end
     end
 end

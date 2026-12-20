@@ -148,7 +148,18 @@ function main(data,root,devices)
                 train = train[1:32,:]
                 fill!(x,0.0)
             end
-            if ARGS[3]=="kernels"
+            if ARGS[3] in ("streams","streams-base")
+                name=="large" || continue
+                jobs = ARGS[3]=="streams" ? unique([1,2,JOBS]) : [1]
+                for alg in (JABBA,XABBA)
+                    stream_workers(io,string(alg),alg(tol=.001,alpha=.1,max_len=4096,partition=1),
+                                   train,x,jobs,root)
+                end
+            elseif ARGS[3]=="clustering"
+                name=="repeated" && continue
+                clustering(io,name,train,x,devices)
+                name=="wide" && clustering(io,"endpoints",repeat(train,8,1),x,devices)
+            elseif ARGS[3]=="kernels"
                 name=="repeated" || kernels(io,name,train,x,devices)
             else
                 compare(io,name,cfg,train,x,devices,root)

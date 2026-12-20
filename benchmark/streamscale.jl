@@ -31,8 +31,9 @@ function run(blocks)
         println(join(exercise(ws,x,blocks,path),','))
     end
 end
-function continuous(ws,x,blocks,path)
-    encode = @timed compress_stream(path,ws,(x for _ in 1:blocks);continuous=true)
+
+function continuous(ws,x,blocks,path,jobs)
+    encode = @timed compress_stream(path,ws,(x for _ in 1:blocks);continuous=true,n_jobs=jobs)
     @assert encode.value == filesize(path)
     totals = Ref((0,0.0))
     decode = @timed decompress_stream(path) do y
@@ -49,19 +50,19 @@ function continuous(ws,x,blocks,path)
             Sys.maxrss(),8n/encode.value,sqrt(err/n))
 end
 
-function long_series(blocks)
+function long_series(blocks,jobs)
     x = [sin(i/20)+.02cos(i) for i in 1:16384]
     ws = CodecWorkspace(fit(XABBA(tol=.001,alpha=.1,max_len=4096),x))
     mktempdir() do dir
         path = joinpath(dir,"payload.abs")
-        continuous(ws,x,8,path)
+        continuous(ws,x,8,path,jobs)
         GC.gc()
-        println(join(continuous(ws,x,blocks,path),','))
+        println(join(continuous(ws,x,blocks,path,jobs),','))
     end
 end
 
-if length(ARGS)==2 && ARGS[2]=="continuous"
-    long_series(parse(Int,ARGS[1]))
+if length(ARGS) in (2,3) && ARGS[2]=="continuous"
+    long_series(parse(Int,ARGS[1]),length(ARGS)==3 ? parse(Int,ARGS[3]) : 1)
 else
     run(parse(Int,only(ARGS)))
 end

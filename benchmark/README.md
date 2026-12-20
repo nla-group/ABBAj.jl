@@ -87,6 +87,26 @@ The `fit` and `fit_transform` rows use JABBA with 16 centers and five iterations
 
 The vector case concatenates 16 held-out rows of 20,000 samples. Route suffixes give the requested block size. Maximum differences use unpartitioned reconstruction as the reference. The continuous memory test streams repeated 16,384-sample vectors through XABBA with `max_len=4096`, checks the sample count and calculates error without retaining the decoded series. Output columns are input blocks, samples, file bytes, write and read seconds, write and read allocated bytes, peak process bytes, Float64 compression ratio and RMSE.
 
+## Clustering quality and stream workers
+
+Use the same script and fixture directory with each environment. The baseline for these modes is `860ccde`. Its backend overloads delegate aggregation and sampled clustering to the host. Both checkouts use Julia's CPU implementation for rows marked `CPU`. Omit `opencl` for CPU-only clustering.
+
+```powershell
+julia --startup-file=no --project=$old -t 4 benchmark/inference.jl "$work/data" "$work/clustering-base" clustering opencl
+julia --startup-file=no --project=$new -t 4 benchmark/inference.jl "$work/data" "$work/clustering" clustering opencl
+julia --startup-file=no --project=$old -t 4 benchmark/inference.jl "$work/data" "$work/streams-base" streams-base
+julia --startup-file=no --project=$new -t 4 benchmark/inference.jl "$work/data" "$work/streams" streams
+foreach ($jobs in 1,4) {
+    foreach ($n in 8,128,1024) {
+        julia --startup-file=no --project=$new -t 4 benchmark/streamscale.jl $n continuous $jobs
+    }
+}
+```
+
+`clustering` compares aggregation at radius 0.1, sampled K-means at a 20% fraction and full K-means. It uses the same training shapes, held-out sets and iteration counts as `kernels`. The `route` column gives the training method. For an initialization comparison, pass `seeding=:random,refine=0`, `seeding=:kmeanspp,refine=0` or `seeding=:kmeanspp,refine=2` to the current backend overload. Evaluate each model with the same exact-duration transform. A low training loss need not give the lowest signal RMSE.
+
+`streams` concatenates four copies of the held-out long rows, supplies 16,384 samples per input chunk and sets `max_len=4096`. It checks 1, 2 and 4 workers against identical bytes and an unpartitioned reconstruction. `streams-base` runs the single-worker comparison. The route gives the frame target. Writes include compression into an IOBuffer. The memory benchmark uses files and reports process peak memory separately from cumulative Julia allocations.
+
 ## Paired timings and stream memory
 
 Each paired script checks output equality and alternates execution order over 20 pairs per case in one process. Choose the script matching the baseline. The stream benchmark runs each block count in a fresh process, writes a temporary file, verifies every decoded block and discards it. `Sys.maxrss()` includes compilation, warm-up and the Julia runtime.

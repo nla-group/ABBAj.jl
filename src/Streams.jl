@@ -1,10 +1,15 @@
 # ABS1 uses a shared ABJ2 header and length-delimited frames. CRCs chain
 # the header and all frames so that removing or reordering a block is detected.
-function write_frame(io,raw,entropy,previous)
+function frame_payload(raw,entropy)
     payload = entropy_payload(raw,entropy,0)
-    data = isnothing(payload) ? raw : payload
+    return isnothing(payload) ? (raw,false) : (payload,true)
+end
+
+write_frame(io,raw,entropy,previous) = write_payload(io,frame_payload(raw,entropy),previous)
+
+function write_payload(io,(data,compressed),previous)
     require_archive(0 < length(data) <= typemax(Int32))
-    tag = UInt32(length(data)) | (isnothing(payload) ? UInt32(0) : 0x80000000)
+    tag = UInt32(length(data)) | (compressed ? 0x80000000 : UInt32(0))
     crc = crc32c(data,previous ⊻ tag)
     putle(io,tag)
     write(io,data) == length(data) || error("short stream write")
@@ -29,7 +34,7 @@ function stream_blocks(chunks,sizehint)
     return chunks
 end
 
-function write_batch_frame(io,tmp,b,lookup,mode,crc)
+function batch_bytes(tmp,b,lookup)
     require_archive(1 <= length(b.shape) <= 32)
     write(tmp,UInt8(length(b.shape)))
     for d in b.shape
@@ -37,7 +42,7 @@ function write_batch_frame(io,tmp,b,lookup,mode,crc)
     end
     putle(tmp,UInt32(length(b)))
     write_rows(tmp,b,lookup,idtype(length(lookup)),true)
-    return write_frame(io,take!(tmp),mode,crc)
+    return take!(tmp)
 end
 
 continuous_samples(x::AbstractVector{<:Real}) = x
@@ -47,81 +52,181 @@ function continuous_samples(blocks)
         throw(ArgumentError("expected vectors of real samples")) for block in blocks))
 end
 
-# ABS2 carries the reconstructed endpoint into the following frame. Its
-# first sample is shared, so readers emit that boundary only once.
-function write_continuous(io,tmp,ws,samples,target,mode,crc,total)
-    cfg = ws.encoder.model.options
+# ABS2 carries the reconstructed endpoint into the following frame. The
+# reader emits that sample only once. Recycle a slot after its ordered write.
+struct StreamFrame
+    widths::Vector{Int}
+    values::Vector{Float64}
+    chars::Vector{Char}
+end
+StreamFrame() = StreamFrame(Int[],Float64[],Char[])
+
+function match_frame!(frame,ws)
+    resize!(frame.chars,length(frame.widths))
+    for i in eachindex(frame.widths)
+        id = nearest_id(Float64(frame.widths[i]),frame.values[i],ws.encoder.index)
+        frame.chars[i] = ws.encoder.chars[id]
+        frame.values[i] = ws.book.centers[id,2]
+    end
+    return nothing
+end
+
+function pack_frame(frame,ws,origin,mode)
+    b = EncodedBatch([frame.chars],[origin],(sum(frame.widths)+1,),
+                     ws.encoder.model.options.last_dim,[frame.widths])
+    raw = batch_bytes(IOBuffer(),b,ws.book.hashmap)
+    return frame_payload(raw,mode)
+end
+
+# The producer owns the input iterator, greedy chain and checksum. Workers
+# never touch the IO or iterator. Bound both queues independently.
+mutable struct FrameQueue{I,W}
+    io::I
+    ws::W
+    mode::Symbol
+    depth::Int
+    origin::Float64
+    crc::UInt32
+    total::Int
+    matching::Vector{Tuple{StreamFrame,Task}}
+    packing::Vector{Tuple{StreamFrame,Task}}
+end
+
+function advance!(q,frame)
+    start = q.origin
+    if q.ws.encoder.model.options isa JointConfig{:endpoint}
+        q.origin = last(frame.values)
+    else
+        # Preserve the serial order of addition across every frame boundary.
+        value = start
+        for inc in frame.values
+            value += inc
+        end
+        isfinite(value) || throw(ArgumentError("reconstruction overflow"))
+        q.origin = value
+    end
+    return start
+end
+
+function commit_frame!(q,frame,payload)
+    q.crc,bytes = write_payload(q.io,payload,q.crc)
+    q.total = Base.Checked.checked_add(q.total,bytes)
+    empty!(frame.widths)
+    empty!(frame.values)
+    return frame
+end
+
+function commit_next!(q)
+    frame,task = popfirst!(q.packing)
+    return commit_frame!(q,frame,fetch(task)::Tuple{Vector{UInt8},Bool})
+end
+
+function pack_next!(q)
+    frame,task = popfirst!(q.matching)
+    fetch(task)
+    start = advance!(q,frame)
+    work = Threads.@spawn pack_frame(frame,q.ws,start,q.mode)
+    push!(q.packing,(frame,work))
+end
+
+function submit!(q,frame)
+    if q.depth==1
+        match_frame!(frame,q.ws)
+        return commit_frame!(q,frame,pack_frame(frame,q.ws,advance!(q,frame),q.mode))
+    end
+    task = Threads.@spawn match_frame!(frame,q.ws)
+    push!(q.matching,(frame,task))
+    length(q.matching)>=q.depth && pack_next!(q)
+    return length(q.packing)>=q.depth ? commit_next!(q) : StreamFrame()
+end
+
+function write_continuous(io,ws,samples,target,mode,crc,total,jobs,max_pending)
+    state = iterate(samples)
+    isnothing(state) && throw(ArgumentError("empty series"))
+    origin = Float64(first(state))
+    q = FrameQueue(io,ws,mode,min(jobs,Threads.nthreads()),origin,crc,total,
+                   Tuple{StreamFrame,Task}[],Tuple{StreamFrame,Task}[])
+    try
+        segment_stream!(q,samples,state,target,max_pending)
+        while !isempty(q.matching)
+            pack_next!(q)
+            length(q.packing)>=q.depth && commit_next!(q)
+        end
+        while !isempty(q.packing)
+            commit_next!(q)
+        end
+        return q.crc,q.total
+    finally
+        # A failed input iterator or short write must not leave workers using ws.
+        for queue in (q.matching,q.packing), (_,task) in queue
+            wait(task)
+        end
+    end
+end
+
+function segment_stream!(q,samples,state,target,max_pending)
+    cfg = q.ws.encoder.model.options
     endpoint = cfg isa JointConfig{:endpoint}
     limit = cfg.max_len == -1 ? typemax(Int) : cfg.max_len
     pending = Float64[]
-    chars,widths = Char[],Int[]
-    sizehint!(pending,min(target+1,65537))
+    frame = StreamFrame()
     intervals = 0
-    nextcheck = target+1
-    state = iterate(samples)
-    isnothing(state) && throw(ArgumentError("empty series"))
-    origin = value = Float64(first(state))
+    base = min(target+1,max_pending,65537)
+    nextcheck = base
+    sizehint!(pending,samples isa AbstractVector ? min(length(samples),base) : base)
     while true
-        if !isnothing(state)
-            v,token = state
-            sample = Float64(v)
-            isfinite(sample) || throw(ArgumentError("continuous input must be finite"))
-            push!(pending,sample)
-            state = iterate(samples,token)
-            !isnothing(state) && length(pending)<nextcheck && continue
-        end
+        v,token = state
+        sample = Float64(v)
+        isfinite(sample) || throw(ArgumentError("continuous input must be finite"))
+        push!(pending,sample)
+        state = iterate(samples,token)
         final = isnothing(state)
+        !final && length(pending)<nextcheck && continue
         a = 1
         while a < length(pending)
             width,inc,err,accepted = Compress.segment_candidate(pending,a,length(pending),cfg.tol,limit)
-            # Only a failed candidate, the configured cap, or EOF closes a
-            # segment. A residual correction at a buffer edge is provisional.
             if !final && accepted < limit && a+accepted==length(pending)
                 break
             end
             isfinite(inc) && isfinite(err) || throw(ArgumentError("segment overflow"))
             a += width
-            id = nearest_id(Float64(width),endpoint ? pending[a] : inc,ws.encoder.index)
-            push!(chars,ws.encoder.chars[id])
-            push!(widths,width)
+            push!(frame.values,endpoint ? pending[a] : inc)
+            push!(frame.widths,width)
             intervals += width
-            v = ws.book.centers[id,2]
-            value = endpoint ? v : value+v
-            isfinite(value) || throw(ArgumentError("reconstruction overflow"))
             if intervals >= target || (final && a==length(pending))
-                batch = EncodedBatch([chars],[origin],(intervals+1,),cfg.last_dim,[widths])
-                crc,bytes = write_batch_frame(io,tmp,batch,ws.book.hashmap,mode,crc)
-                total = Base.Checked.checked_add(total,bytes)
-                empty!(chars)
-                empty!(widths)
-                origin,intervals = value,0
+                frame = submit!(q,frame)
+                intervals = 0
             end
         end
         if final
             length(pending)>=2 || throw(ArgumentError("need at least two samples"))
-            return crc,total
+            return nothing
         end
         left = length(pending)-a+1
+        left<max_pending || throw(ArgumentError("unfinished segment exceeds max_pending"))
         a>1 && copyto!(pending,1,pending,a,left)
         resize!(pending,left)
-        # Geometric growth bounds rescanning cost for long linear stretches.
-        nextcheck = max(target+1,min(2left,limit==typemax(Int) ? limit : limit+1))
+        nextcheck = min(max_pending,max(base,min(2left,limit==typemax(Int) ? limit : limit+1)))
     end
 end
 
 """
     compress_stream(io, model_or_workspace, source; block_size=nothing,
-                    entropy=:auto, exact_lengths=true, n_jobs=1, continuous=false)
+                    entropy=:auto, exact_lengths=true, n_jobs=1, continuous=false, max_pending=typemax(Int))
 
-Write an ABS1 stream and return its byte count. Pass a vector (blocks of 65536 samples), a matrix (64 rows), or an iterator yielding complete dense blocks. A final single sample joins the previous block. Segmentation restarts at each block by default. Set continuous=true for an ABS2 stream of finite samples with exact durations and uninterrupted segmentation across blocks. Provide a fitted model, prepared encoder or reusable workspace.
+Write an ABS1 stream and return its byte count. Pass a vector (blocks of 65536 samples), a matrix (64 rows), or an iterator yielding complete dense blocks. A final single sample joins the previous block. Segmentation restarts at each block by default. Set continuous=true for an ABS2 stream of finite samples with exact durations and uninterrupted segmentation across blocks. In continuous mode, n_jobs controls parallel lookup and packing. max_pending limits the number of raw samples held for segment decisions. If more are required, encoding fails without splitting the segment.
 """
 function compress_stream(io::IO,model,source;block_size::Union{Nothing,Int}=nothing,
-                         entropy=:auto,exact_lengths::Bool=true,n_jobs=1,continuous::Bool=false)
+                         entropy=:auto,exact_lengths::Bool=true,n_jobs=1,continuous::Bool=false,
+                         max_pending::Int=typemax(Int))
     isnothing(block_size) || 0 < block_size <= typemax(Int32) || throw(ArgumentError("invalid block_size"))
+    max_pending>=2 && (continuous || max_pending==typemax(Int)) ||
+        throw(ArgumentError("max_pending requires continuous mode and at least two samples"))
     ws = model isa CodecWorkspace ? model : CodecWorkspace(model)
     if continuous
-        exact_lengths && workers(n_jobs)==1 && ws.policy !== :gpu ||
-            throw(ArgumentError("continuous mode needs exact lengths and one CPU worker"))
+        jobs = workers(n_jobs)
+        exact_lengths && ws.policy !== :gpu ||
+            throw(ArgumentError("continuous mode needs exact lengths and a CPU workspace"))
         ws.last = :cpu
     end
     blocks = continuous ? continuous_samples(source) : stream_blocks(source,block_size)
@@ -133,12 +238,12 @@ function compress_stream(io::IO,model,source;block_size::Union{Nothing,Int}=noth
     total = nbytes+4
     lookup = ws.book.hashmap
     if continuous
-        crc,total = write_continuous(io,tmp,ws,blocks,something(block_size,65536),entropy,crc,total)
+        crc,total = write_continuous(io,ws,blocks,something(block_size,65536),entropy,crc,total,jobs,max_pending)
     else
         for block in blocks
             block isa AbstractArray || throw(ArgumentError("expected an array per block"))
             batch,_ = transform!(ws,block;n_jobs,exact_lengths)
-            crc,nbytes = write_batch_frame(io,tmp,batch,lookup,entropy,crc)
+            crc,nbytes = write_frame(io,batch_bytes(tmp,batch,lookup),entropy,crc)
             total = Base.Checked.checked_add(total,nbytes)
         end
     end
