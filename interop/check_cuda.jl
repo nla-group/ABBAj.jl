@@ -7,7 +7,7 @@ include(joinpath(@__DIR__,"..","test","kernel.jl"))
 
 @testset "CUDA $(CUDA.name(CUDA.device()))" begin
     backend = get_backend(CUDA.zeros(Float64,1))
-    @test KernelAbstractions.isgpu(backend)
+    @test backend isa CUDA.CUDABackend
     @test KernelAbstractions.supports_float64(backend)
     check_backend(backend)
     CUDA.synchronize()
