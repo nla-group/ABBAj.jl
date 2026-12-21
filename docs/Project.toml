@@ -2,10 +2,10 @@
 ABBAj = "6b41afa3-2ed9-49a7-abc1-b2d458227d0d"
 Documenter = "e30172f5-a6a5-5a46-863b-614d45cd2de4"
 
-[sources]
-ABBAj = {path = ".."}
+[sources.ABBAj]
+path = ".."
 
 [compat]
-ABBAj = "0.2"
+ABBAj = "0.2, 0.1"
 Documenter = "1"
 julia = "1.10"
